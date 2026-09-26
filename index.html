@@ -7,7 +7,7 @@
 <meta http-equiv="Pragma" content="no-cache">
 <meta http-equiv="Expires" content="0">
 <meta name="gs-app-id" content="labelkeeper">
-<meta name="version" content="3.28.3">
+<meta name="version" content="3.28.4-test">
 
 <!-- App Meta Tags -->
 <meta name="description" content="Print labels without wasting a single position. Track which spots on your label sheets have been used.">
@@ -7413,7 +7413,7 @@ body.dark-mode .wf1-narrowed-option.suggested::after {
   <header class="app-header">
     <div class="app-title">
       🏷️ LabelKeeper
-      <span class="version">v3.28.3</span>
+      <span class="version">v3.28.4-test</span>
     </div>
     <div class="header-actions">
       <div id="lkAuthUI"></div>
@@ -9006,7 +9006,7 @@ Examples:
     <div class="welcome-header">
       <div class="welcome-icon">🏷️</div>
       <div class="welcome-title">Welcome to LabelKeeper</div>
-      <div class="welcome-version">v3.28.3</div>
+      <div class="welcome-version">v3.28.4-test</div>
     </div>
     <div class="welcome-body">
       <div class="welcome-tagline">
@@ -14271,7 +14271,7 @@ function cloneSavedText(id, newName) {
 
 function exportAllDataJSON() {
   const data = {
-    version: '3.28.3',
+    version: '3.28.4-test',
     exportedAt: new Date().toISOString(),
     sheets,
     savedTexts,
@@ -21539,11 +21539,12 @@ function buildSheetPrintHtml(sh, manifest) {
   }
   // Tent card fold line styling
   if (isTentCard) {
-    html += '.print-label.tent-card { position:relative; padding:0; }';
+    html += '.print-label.tent-card { padding:0; }'; // stays position:absolute like every label (relative stacked cards down the page)
     html += '.fold-line { position:absolute; left:0; right:0; top:50%; border-top:1px dashed #ccc; z-index:1; }';
     html += '.tent-top, .tent-bottom { position:absolute; left:0; right:0; display:flex; flex-direction:column; justify-content:center; align-items:center; padding:0.1in; box-sizing:border-box; }';
-    html += '.tent-top { top:0; height:50%; }';
-    html += '.tent-bottom { bottom:0; height:50%; transform:rotate(180deg); }';
+    html += '.tent-top { top:0; height:50%; transform:rotate(180deg); }'; // top half upside down: both faces read upright when folded
+    html += '.tent-bottom { bottom:0; height:50%; }';
+    html += '.tent-top .print-text-zone, .tent-bottom .print-text-zone { justify-content:center; }';
   }
   // Label boundary debugging rectangles
   if (settings.showLabelBoundaries) {
@@ -26348,9 +26349,9 @@ function wf1RenderPreview() {
     html += '<div class="wf1-batch-preview-scroll">';
     const showCount = Math.min(qty, 5);
     for (let i = 0; i < showCount; i++) {
-      html += '<div class="wf1-batch-preview-label">';
+      html += '<div class="wf1-batch-preview-label"><div class="wf1-batch-label-content">';
       html += renderLabelPreviewHtml(wf1BatchContent[i]);
-      html += '</div>';
+      html += '</div></div>';
     }
     if (qty > showCount) {
       html += '<div style="font-size:12px; color:var(--text-muted); text-align:center; padding:8px;">...and ' + (qty - showCount) + ' more</div>';
@@ -26587,11 +26588,12 @@ function buildCombinedPrintHtml(sh, manifest, sheetId) {
     html += '.print-label.round-label .print-line { justify-content:center; text-align:center; }';
   }
   if (isTentCard) {
-    html += '.print-label.tent-card { position:relative; padding:0; }';
+    html += '.print-label.tent-card { padding:0; }'; // stays position:absolute like every label (relative stacked cards down the page)
     html += '.fold-line { position:absolute; left:0; right:0; top:50%; border-top:1px dashed #ccc; z-index:1; }';
     html += '.tent-top, .tent-bottom { position:absolute; left:0; right:0; display:flex; flex-direction:column; justify-content:center; align-items:center; padding:0.1in; box-sizing:border-box; }';
-    html += '.tent-top { top:0; height:50%; }';
-    html += '.tent-bottom { bottom:0; height:50%; transform:rotate(180deg); }';
+    html += '.tent-top { top:0; height:50%; transform:rotate(180deg); }'; // top half upside down: both faces read upright when folded
+    html += '.tent-bottom { bottom:0; height:50%; }';
+    html += '.tent-top .print-text-zone, .tent-bottom .print-text-zone { justify-content:center; }';
   }
   // ID label page styles - must force new page
   html += '.id-page { width: 8.5in; min-height: 11in; height: 11in; display: flex; align-items: center; justify-content: center; font-family: Arial, sans-serif; page-break-before: always; page-break-inside: avoid; box-sizing: border-box; }';
@@ -26630,7 +26632,14 @@ function buildCombinedPrintHtml(sh, manifest, sheetId) {
       if (item.border.right) borderStyle += 'border-right:2px solid ' + brc + ';';
     }
 
-    if (hasQR && hasGraphics) {
+    if (isTentCard) {
+      // Tent card: same on both halves (matches buildSheetPrintHtml)
+      html += '<div class="print-label tent-card" style="top:' + top + 'in;left:' + left + 'in;width:' + spec.labelW + 'in;height:' + spec.labelH + 'in;">';
+      html += '<div class="fold-line"></div>';
+      html += '<div class="tent-top"><div class="print-text-zone">' + linesHtml + '</div></div>';
+      html += '<div class="tent-bottom"><div class="print-text-zone">' + linesHtml + '</div></div>';
+      html += '</div>';
+    } else if (hasQR && hasGraphics) {
       // Combined graphics + QR layout (matches buildSheetPrintHtml)
       const qrDataURL = getQRDataURL(item, spec);
       const qrPosition = bc.position || 'right';
@@ -29600,7 +29609,7 @@ function safeLoad(key, defaultValue) {
 
 function exportAllData() {
   const data = {
-    version: '3.28.3',
+    version: '3.28.4-test',
     exportedAt: new Date().toISOString(),
     settings: settings,
     sheets: sheets,
@@ -29841,7 +29850,7 @@ async function startSyncShare() {
 
   // Prepare data
   const data = {
-    version: '3.28.3',
+    version: '3.28.4-test',
     exportedAt: new Date().toISOString(),
     sheets: sheets,
     activeSheetId: activeSheetId,
@@ -30194,7 +30203,7 @@ async function satelliteShareToPrimary() {
   const pendingTexts = savedTexts.filter(t => pending.includes(t.id));
 
   const data = {
-    version: '3.28.3',
+    version: '3.28.4-test',
     type: 'satellite_contribution',
     storeId: getOrCreateStoreId(),
     exportedAt: new Date().toISOString(),
@@ -30598,7 +30607,7 @@ async function primaryShareToSatellite() {
 
   // Prepare full state data
   const data = {
-    version: '3.28.3',
+    version: '3.28.4-test',
     type: 'primary_share',
     exportedAt: new Date().toISOString(),
     sheets: sheets,
@@ -30682,7 +30691,7 @@ async function primaryTransferRole() {
 
       // Prepare transfer data - includes full state + transfer flag
       const data = {
-        version: '3.28.3',
+        version: '3.28.4-test',
         type: 'primary_transfer',
         exportedAt: new Date().toISOString(),
         sheets: sheets,
@@ -30895,7 +30904,7 @@ function init() {
   
   // Log stats for debugging
   const stats = getDataStats();
-  console.log('LabelKeeper v3.28.3 initialized', stats);
+  console.log('LabelKeeper v3.28.4-test initialized', stats);
 }
 
 // ========== PRINT CARD AUTH HELPERS (must be global — called from onAuthStateChanged) ==========
@@ -30962,6 +30971,136 @@ function processShippingLabelSession(payload) {
   }
 }
 
+// ---- NAME LIST SESSIONS (name tags / table tent cards) ----
+// Payload: { productName, type: 'name-list', product: '5395' | '5302', names: [..], blanks: N, title?, source? }
+// Builds a batch job (one label per name, then `blanks` empty labels) and opens the wizard at the preview step.
+// Tent cards (5302) print each name on both halves, the top half rotated 180°, via buildSheetPrintHtml.
+const NAME_LIST_PRODUCTS = {
+  '5395': { noun: 'Name tags', nameMaxPt: 30, titleMaxPt: 11, widthIn: 3.05 },
+  '5302': { noun: 'Table cards', nameMaxPt: 36, titleMaxPt: 12, widthIn: 3.1 }
+};
+const NAME_LIST_MIN_PT = 10;
+const NAME_LIST_SPLIT_BELOW_PT = 14; // a name that only fits on one line below this size goes on two lines
+const NAME_LIST_MAX_NAMES = 500;
+const NAME_LIST_MAX_BLANKS = 100;
+
+// Largest point size (between minPt and maxPt) at which `text` fits on one line `widthIn` inches wide.
+// Print lines never wrap, so a long name is shrunk rather than cut off.
+function nameListFitPt(text, maxPt, minPt, widthIn, bold) {
+  let em = 0;
+  try {
+    if (!nameListFitPt._ctx) nameListFitPt._ctx = document.createElement('canvas').getContext('2d');
+    const ctx = nameListFitPt._ctx;
+    ctx.font = (bold ? 'bold ' : '') + '100px Arial, Helvetica, sans-serif';
+    em = ctx.measureText(text).width / 100;
+  } catch (e) { em = 0; }
+  if (!em) em = text.length * 0.62; // fallback estimate for bold Arial
+  const fit = Math.floor((widthIn * 72) / em);
+  return Math.max(minPt, Math.min(maxPt, fit));
+}
+
+// Guest-supplied text: one line, and no LabelKeeper line syntax (|| split, __ fill line).
+function nameListCleanText(value) {
+  return String(value == null ? '' : value)
+    .replace(/\s+/g, ' ')
+    .replace(/\|{2,}/g, '|')
+    .replace(/_{2,}/g, '_')
+    .trim();
+}
+
+function nameListLine(text, pt, bold, color) {
+  return { text: text, align: 'center', fontSize: pt, fontFamily: 'default', bold: !!bold, italic: false, underline: false, strikethrough: false, color: color || '', fillColor: '', borders: '' };
+}
+
+function processNameListSession(payload) {
+  const product = String(payload.product || '');
+  const cfg = NAME_LIST_PRODUCTS[product];
+  if (!cfg || !LABEL_TYPES[product]) {
+    showToast('This print job asks for label "' + (product || 'none') + '", which LabelKeeper can\'t use for names yet. Use 5395 name badges or 5302 tent cards.', 'warning', 6000);
+    return;
+  }
+
+  const names = (Array.isArray(payload.names) ? payload.names : [])
+    .map(nameListCleanText)
+    .filter(function(n) { return n; })
+    .slice(0, NAME_LIST_MAX_NAMES);
+  const blanks = Math.max(0, Math.min(NAME_LIST_MAX_BLANKS, parseInt(payload.blanks, 10) || 0));
+  if (names.length === 0 && blanks === 0) {
+    showToast('No guest names came with this print job. Try again from the party page.', 'warning');
+    return;
+  }
+
+  const title = nameListCleanText(payload.title);
+  const titlePt = title ? nameListFitPt(title, cfg.titleMaxPt, 8, cfg.widthIn, false) : 0;
+
+  const content = names.map(function(name) {
+    let lines;
+    const onePt = nameListFitPt(name, cfg.nameMaxPt, 1, cfg.widthIn, true);
+    const words = name.split(' ');
+    if (onePt < NAME_LIST_SPLIT_BELOW_PT && words.length > 1) {
+      // Too long for one readable line: break at the space that best balances the two halves
+      let best = null;
+      for (let i = 1; i < words.length; i++) {
+        const a = words.slice(0, i).join(' '), b = words.slice(i).join(' ');
+        const pt = Math.min(nameListFitPt(a, cfg.nameMaxPt, 1, cfg.widthIn, true), nameListFitPt(b, cfg.nameMaxPt, 1, cfg.widthIn, true));
+        if (!best || pt > best.pt) best = { a: a, b: b, pt: pt };
+      }
+      const pt = Math.max(NAME_LIST_MIN_PT, best.pt);
+      lines = [nameListLine(best.a, pt, true, ''), nameListLine(best.b, pt, true, '')];
+    } else {
+      lines = [nameListLine(name, Math.max(NAME_LIST_MIN_PT, onePt), true, '')];
+    }
+    if (title) lines.push(nameListLine(title, titlePt, false, '#555555'));
+    return lines;
+  });
+  for (let i = 0; i < blanks; i++) content.push([]);
+
+  settings.lastLabelType = product;
+  saveSettings();
+  wf1Start();
+  if (settings.deviceRole === 'satellite') return; // wf1Start already explained why
+
+  setTimeout(function() {
+    const spec = LABEL_TYPES[product];
+    const lps = spec.cols * spec.rows;
+    const qty = content.length;
+
+    wf1LabelType = product;
+    wf1JobType = 'batch';
+    wf1BatchContent = content;
+    wf1Quantity = qty;
+    wf1Orientation = 'next';
+    wf1BatchSelectedTemplate = null;
+    wf1SelectedSavedTextId = null;
+    wf1FeSnapshot = null;
+    wf1ContentLines = [];
+    wf1MultiSheetPlan = null;
+
+    // Sheet choice mirrors the product-card path: most recently used matching sheet with room,
+    // else a new sheet; the batch multi-sheet plan when the job needs more than one sheet.
+    const matchingSheets = Object.values(sheets)
+      .filter(function(s) { return s.labelType === product && !s.retired && getRemainingCount(s) > 0; })
+      .map(function(s) { return Object.assign({}, s, { remaining: getRemainingCount(s) }); })
+      .sort(function(a, b) { return (b.lastUsedAt || 0) - (a.lastUsedAt || 0); });
+    const fits = matchingSheets.find(function(s) { return s.remaining >= qty; });
+    if (fits) {
+      wf1SelectedSheet = { isNew: false, id: fits.id };
+    } else if (qty <= lps) {
+      wf1SelectedSheet = { isNew: true };
+    } else {
+      const inv = inventory[product];
+      const plan = wf1BuildMultiSheetPlan(matchingSheets, lps, qty, !!(inv && inv.stock > 0), inv);
+      wf1MultiSheetPlan = plan;
+      wf1SelectedSheet = { isNew: false, id: '__multi__', plan: plan };
+    }
+
+    wf1Step = 7;
+    wf1RenderPreview();
+    wf1ShowStep('wf1Step7');
+    showToast(cfg.noun + ' ready — ' + names.length + ' name' + (names.length !== 1 ? 's' : ''), 'success');
+  }, 300);
+}
+
 async function processPrintCardSession(sessionId) {
   try {
     const resp = await fetch(LK_API_URL + '/sessions/' + sessionId);
@@ -30974,6 +31113,12 @@ async function processPrintCardSession(sessionId) {
     // Shipping label — full-bleed 4x6 image print
     if (payload.type === 'shipping-label' && payload.labelImageUrl) {
       processShippingLabelSession(payload);
+      return;
+    }
+
+    // Name list — name tags (5395) or table tent cards (5302), e.g. from InviteFromMe
+    if (payload.type === 'name-list') {
+      processNameListSession(payload);
       return;
     }
 
