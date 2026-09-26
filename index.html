@@ -7,7 +7,7 @@
 <meta http-equiv="Pragma" content="no-cache">
 <meta http-equiv="Expires" content="0">
 <meta name="gs-app-id" content="labelkeeper">
-<meta name="version" content="3.27.8">
+<meta name="version" content="3.28.3">
 
 <!-- App Meta Tags -->
 <meta name="description" content="Print labels without wasting a single position. Track which spots on your label sheets have been used.">
@@ -5862,9 +5862,13 @@ body.dark-mode .wf1-narrowed-option.suggested::after {
 /* ===== WF1 Step 7: Preview ===== */
 .wf1-preview-summary { font-size: 14px; color: var(--text-muted); margin-bottom: 16px; }
 .wf1-preview-frame {
-  border: 2px solid var(--border); border-radius: var(--radius-sm);
-  padding: 16px; background: #fff; min-height: 120px;
-  display: flex; flex-direction: column; justify-content: center; align-items: center;
+  border: 2px solid var(--border); border-radius: 10px;
+  padding: 16px; min-height: 120px;
+  display: flex; justify-content: center; align-items: center;
+  background: repeating-conic-gradient(#d8d8d2 0% 25%, #e4e4de 0% 50%) 50% / 12px 12px;
+}
+[data-theme="dark"] .wf1-preview-frame {
+  background: repeating-conic-gradient(#2a2a32 0% 25%, #1e1e26 0% 50%) 50% / 12px 12px;
 }
 .wf1-preview-label-box {
   border: 1px dashed #ccc; padding: 10px 14px; max-width: 300px; width: 100%; box-sizing: border-box;
@@ -7409,7 +7413,7 @@ body.dark-mode .wf1-narrowed-option.suggested::after {
   <header class="app-header">
     <div class="app-title">
       🏷️ LabelKeeper
-      <span class="version">v3.27.8</span>
+      <span class="version">v3.28.3</span>
     </div>
     <div class="header-actions">
       <div id="lkAuthUI"></div>
@@ -9002,7 +9006,7 @@ Examples:
     <div class="welcome-header">
       <div class="welcome-icon">🏷️</div>
       <div class="welcome-title">Welcome to LabelKeeper</div>
-      <div class="welcome-version">v3.27.8</div>
+      <div class="welcome-version">v3.28.3</div>
     </div>
     <div class="welcome-body">
       <div class="welcome-tagline">
@@ -9603,9 +9607,11 @@ const LABEL_TYPES = {
   // Name Badges & Tent Cards (Session 21)
   '5395': { name: '5395', desc: 'Name Badge', labelW: 3.375, labelH: 2.333, cols: 2, rows: 4, topMargin: 0.55, leftMargin: 0.6875, hGutter: 0.375, vGutter: 0.19, sizeDisplay: '2⅓″ × 3⅜″', layoutDisplay: '2 × 4', category: 'badge' },
   '5302': { name: '5302', desc: 'Tent Card (Small)', labelW: 3.5, labelH: 4, cols: 2, rows: 2, topMargin: 0.75, leftMargin: 0.75, hGutter: 0, vGutter: 0, sizeDisplay: '3½″ × 2″ (folded)', layoutDisplay: '2 × 2', category: 'tent', foldLine: 2 },
-  '5371': { name: '5371 / 8371', desc: 'Business Card', labelW: 3.5, labelH: 2, cols: 2, rows: 5, topMargin: 0.5, leftMargin: 0.75, hGutter: 0, vGutter: 0, sizeDisplay: '3½″ × 2″', layoutDisplay: '2 × 5', category: 'card' }
+  '5371': { name: '5371 / 8371', desc: 'Business Card', labelW: 3.5, labelH: 2, cols: 2, rows: 5, topMargin: 0.5, leftMargin: 0.75, hGutter: 0, vGutter: 0, sizeDisplay: '3½″ × 2″', layoutDisplay: '2 × 5', category: 'card' },
+  // Shipping Labels
+  '4x6-fullbleed': { name: '4×6 Shipping', desc: 'Full-Bleed Shipping Label', labelW: 4, labelH: 6, cols: 1, rows: 1, topMargin: 0, leftMargin: 0, hGutter: 0, vGutter: 0, sizeDisplay: '4″ × 6″', layoutDisplay: '1 × 1', category: 'shipping' }
 };
-const TYPE_ORDER = ['5160', '5163', '5164', '5161', '5162', '5167', '5195', '5168', '5165', '8293', '5395', '5302', '5371'];
+const TYPE_ORDER = ['5160', '5163', '5164', '5161', '5162', '5167', '5195', '5168', '5165', '8293', '5395', '5302', '5371', '4x6-fullbleed'];
 
 // ========== LOCALSTORAGE KEYS ==========
 // v1.x compatible keys (preserved for data migration)
@@ -9778,7 +9784,12 @@ async function loadFromCloud() {
     }
   }
   if (cloudData.activeSheet !== undefined) { activeSheetId = cloudData.activeSheet; localStorage.setItem(ACTIVE_KEY, activeSheetId || ''); }
-  if (cloudData.texts) { savedTexts = cloudData.texts; localStorage.setItem(TEXTS_KEY, JSON.stringify(savedTexts)); }
+  if (cloudData.texts) {
+    const cloudTexts = Array.isArray(cloudData.texts) ? cloudData.texts : Object.values(cloudData.texts);
+    console.log('[Cloud] loaded texts from Firebase, count:', cloudTexts.length, 'isArray:', Array.isArray(cloudData.texts));
+    savedTexts = cloudTexts;
+    localStorage.setItem(TEXTS_KEY, JSON.stringify(savedTexts));
+  }
   if (cloudData.settings) {
     // Merge cloud settings but preserve device-local fields
     const localOnly = {};
@@ -13770,8 +13781,22 @@ function loadSavedTexts() {
 function saveSavedTexts() {
   try {
     localStorage.setItem(TEXTS_KEY, JSON.stringify(savedTexts));
-    cloudStore.save('texts', savedTexts);
-  } catch(e) {}
+    const ref = cloudStore._ref('texts');
+    if (ref) {
+      // Scrub undefined values — Firebase rejects them
+      const clean = JSON.parse(JSON.stringify(savedTexts));
+      ref.set(clean).then(() => {
+        console.log('[Cloud] texts saved successfully, count:', savedTexts.length);
+      }).catch(e => {
+        console.error('[Cloud] texts save FAILED:', e.message);
+        showToast('Cloud save failed: ' + e.message, 'error');
+      });
+    } else {
+      console.warn('[Cloud] texts save skipped — not signed in');
+    }
+  } catch(e) {
+    console.error('[Cloud] texts save exception:', e.message);
+  }
 }
 
 // ========== INVENTORY ==========
@@ -14246,7 +14271,7 @@ function cloneSavedText(id, newName) {
 
 function exportAllDataJSON() {
   const data = {
-    version: '3.27.8',
+    version: '3.28.3',
     exportedAt: new Date().toISOString(),
     sheets,
     savedTexts,
@@ -19152,9 +19177,9 @@ function saveFromFullEditor() {
       
       text.text = serialized;
       text.alignV = feAlignV;
-      text.graphics = feGraphics.left || feGraphics.right ? { ...feGraphics } : undefined;
-      text.border = hasBorder ? { ...feBorder } : undefined;
-      text.barcode = hasBarcode ? { ...feCurrentBarcode } : undefined;
+      text.graphics = feGraphics.left || feGraphics.right ? { ...feGraphics } : null;
+      text.border = hasBorder ? { ...feBorder } : null;
+      text.barcode = hasBarcode ? { ...feCurrentBarcode } : null;
       saveSavedTexts();
       showToast('Saved changes', 'success');
       renderCurrentTab();
@@ -19174,9 +19199,9 @@ function saveFromFullEditor() {
       text: serialized,
       isTemplate: feIsTemplate,
       alignV: feAlignV,
-      graphics: feGraphics.left || feGraphics.right ? { ...feGraphics } : undefined,
-      border: hasBorder ? { ...feBorder } : undefined,
-      barcode: hasBarcode ? { ...feCurrentBarcode } : undefined,
+      graphics: feGraphics.left || feGraphics.right ? { ...feGraphics } : null,
+      border: hasBorder ? { ...feBorder } : null,
+      barcode: hasBarcode ? { ...feCurrentBarcode } : null,
       tokens: feIsTemplate ? extractTokens(serialized) : []
     };
     
@@ -19235,8 +19260,8 @@ function saveStyleTemplateFromFullEditor() {
       styleTemplate.labelType = labelType;
       styleTemplate.alignV = feAlignV;
       styleTemplate.lineStyles = lineStyles;
-      styleTemplate.graphics = feGraphics.left || feGraphics.right ? { ...feGraphics } : undefined;
-      styleTemplate.border = hasBorder ? { ...feBorder } : undefined;
+      styleTemplate.graphics = feGraphics.left || feGraphics.right ? { ...feGraphics } : null;
+      styleTemplate.border = hasBorder ? { ...feBorder } : null;
       
       saveSavedTexts();
       showToast('Style template saved', 'success');
@@ -19260,10 +19285,10 @@ function saveStyleTemplateFromFullEditor() {
       builtin: false,
       alignV: feAlignV,
       lineStyles: lineStyles,
-      graphics: feGraphics.left || feGraphics.right ? { ...feGraphics } : undefined,
-      border: hasBorder ? { ...feBorder } : undefined
+      graphics: feGraphics.left || feGraphics.right ? { ...feGraphics } : null,
+      border: hasBorder ? { ...feBorder } : null
     };
-    
+
     savedTexts.push(newStyleTemplate);
     saveSavedTexts();
     showToast('Created style "' + name + '"', 'success');
@@ -19305,6 +19330,30 @@ function openFullEditorFromWizard() {
         feLines[i - 1].fontSize = wf1LineSizes[i - 1] || 11;
       }
     }
+
+    // Transfer saved content properties (alignV, graphics, border, barcode) to Full Editor
+    if (wf1SelectedSavedTextId) {
+      const savedText = getSavedText(wf1SelectedSavedTextId);
+      if (savedText) {
+        feAlignV = savedText.alignV || 'center';
+        document.querySelectorAll('.fe-valign-btn').forEach(btn => {
+          btn.classList.toggle('active', btn.dataset.valign === feAlignV);
+        });
+        if (savedText.graphics) {
+          feGraphics = { ...savedText.graphics };
+          renderFeGraphics();
+        }
+        if (savedText.border) {
+          feBorder = { ...savedText.border };
+          renderFeBorder();
+        }
+        if (savedText.barcode) {
+          feCurrentBarcode = { ...savedText.barcode };
+          renderFeBarcode();
+        }
+      }
+    }
+
     updateFullEditorPreview();
     showToast('Switched to full editor. Use "Back to Wizard" when done.', 'info');
     return;
@@ -24615,10 +24664,8 @@ function wf1RenderIndividualEditor(area) {
   // Preview
   html += '<div class="editor-preview-section">' +
     '<div class="editor-preview-label">Preview</div>' +
-    '<div class="editor-preview-frame">' +
-      '<div class="editor-preview-label-box" id="wf1PreviewBox">' +
-        '<div class="preview-line align-left" style="font-size:11px; color:#999;">Your text will appear here</div>' +
-      '</div>' +
+    '<div class="fe-preview-container" id="wf1PreviewBox">' +
+      '<div class="fe-preview-label empty-preview" style="width:200px;min-height:80px;"><span>Your text will appear here</span></div>' +
     '</div>' +
   '</div>';
   
@@ -24837,115 +24884,154 @@ function wf1ApplyStyleTemplate(templateId) {
 function wf1UpdateEditorPreview() {
   const box = document.getElementById('wf1PreviewBox');
   if (!box) return;
-  
-  // Check for graphics and barcode from snapshot
-  const hasLeftGfx = wf1FeSnapshot && wf1FeSnapshot.graphics && wf1FeSnapshot.graphics.left;
-  const hasRightGfx = wf1FeSnapshot && wf1FeSnapshot.graphics && wf1FeSnapshot.graphics.right;
-  const hasBarcode = wf1FeSnapshot && wf1FeSnapshot.barcode && wf1FeSnapshot.barcode.enabled;
-  const barcodePosition = hasBarcode ? wf1FeSnapshot.barcode.position : null;
-  const barcodeOnly = barcodePosition === 'only';
-  
-  // Determine if we have left/right side content (graphics or QR)
-  const hasLeftContent = hasLeftGfx || barcodePosition === 'left';
-  const hasRightContent = hasRightGfx || barcodePosition === 'right';
-  const hasSideContent = hasLeftContent || hasRightContent;
-  
-  // Build line objects for canonical renderer
-  let hasContent = false;
+
+  // Build line objects from editor inputs
   const lineObjects = [];
   for (let i = 1; i <= 4; i++) {
     const input = document.getElementById('wf1Line' + i);
     if (!input) continue;
     const text = input.value.trim();
     if (!text) continue;
-    hasContent = true;
-    
-    const align = wf1LineAligns[i - 1];
-    const size = wf1LineSizes[i - 1];
-    
-    // Get style from snapshot if available (from style template or Full Editor)
-    const snap = wf1FeSnapshot && wf1FeSnapshot.lines[i - 1];
-    
-    // Build line object for canonical renderer
+
     const lineObj = {
       text: text,
-      align: align,
-      fontSize: size
+      align: wf1LineAligns[i - 1],
+      fontSize: wf1LineSizes[i - 1]
     };
-    
-    if (snap) {
-      if (snap.fontFamily) lineObj.fontFamily = snap.fontFamily;
-      if (snap.color) lineObj.color = snap.color;
-      if (snap.bold) lineObj.bold = snap.bold;
-      if (snap.italic) lineObj.italic = snap.italic;
-      if (snap.underline) lineObj.underline = snap.underline;
+
+    // Get style from snapshot (Full Editor/style template) or from saved content lines
+    const snap = wf1FeSnapshot && wf1FeSnapshot.lines[i - 1];
+    const saved = wf1ContentLines && wf1ContentLines[i - 1];
+    const styleSource = snap || saved;
+    if (styleSource) {
+      if (styleSource.fontFamily) lineObj.fontFamily = styleSource.fontFamily;
+      if (styleSource.color) lineObj.color = styleSource.color;
+      if (styleSource.bold) lineObj.bold = styleSource.bold;
+      if (styleSource.italic) lineObj.italic = styleSource.italic;
+      if (styleSource.underline) lineObj.underline = styleSource.underline;
+      if (styleSource.strikethrough) lineObj.strikethrough = styleSource.strikethrough;
+      if (styleSource.fillColor) lineObj.fillColor = styleSource.fillColor;
     }
-    
+
     lineObjects.push(lineObj);
   }
-  
-  // Use canonical renderer for lines
-  const linesHtml = renderLabelPreviewHtml(lineObjects);
-  
-  // Generate QR code if enabled
-  let qrDataUrl = null;
-  if (hasBarcode && wf1FeSnapshot.barcode.type === 'qr') {
-    qrDataUrl = wf1GeneratePreviewQR();
+
+  // Resolve alignV, graphics, border, barcode from saved content or snapshot
+  let graphics = null;
+  let border = null;
+  let barcode = null;
+  let alignV = 'center';
+
+  if (wf1SelectedSavedTextId) {
+    const savedText = getSavedText(wf1SelectedSavedTextId);
+    if (savedText) {
+      graphics = savedText.graphics || null;
+      border = savedText.border || null;
+      barcode = savedText.barcode ? { ...savedText.barcode } : null;
+      alignV = savedText.alignV || 'center';
+    }
   }
-  
-  let html = '';
-  
-  // QR Only mode - just show the QR code centered
-  if (barcodeOnly && qrDataUrl) {
-    html = '<div style="display:flex;justify-content:center;align-items:center;width:100%;height:100%;min-height:60px;"><img src="' + qrDataUrl + '" style="width:50px;height:50px;"></div>';
-    box.innerHTML = html;
+
+  if (wf1FeSnapshot) {
+    graphics = wf1FeSnapshot.graphics || null;
+    border = wf1FeSnapshot.border || null;
+    barcode = wf1FeSnapshot.barcode ? { ...wf1FeSnapshot.barcode } : null;
+    alignV = wf1FeSnapshot.alignV || 'center';
+  }
+
+  // Generate QR data if barcode is enabled
+  if (barcode && barcode.enabled && barcode.type === 'qr') {
+    if (barcode.fixedData) {
+      barcode.data = barcode.fixedData;
+    } else if (lineObjects.length > 0) {
+      const textLines = lineObjects.map(l => l.text).filter(Boolean);
+      if (textLines.length > 0) {
+        let textToEncode = textLines.join('\n');
+        if (barcode.encodeType === 'vcard') {
+          textToEncode = generateVCard(textLines);
+        } else if (barcode.encodeType === 'url' && !textToEncode.startsWith('http')) {
+          textToEncode = 'https://' + textToEncode;
+        }
+        barcode.data = textToEncode;
+      }
+    }
+  }
+
+  // Get label dimensions
+  const labelType = wf1LabelType || settings.lastLabelType || '5160';
+  const spec = LABEL_TYPES[labelType];
+  const aspectRatio = spec ? (spec.labelW / spec.labelH) : 2.5;
+  const maxWidth = 300;
+  const width = Math.min(maxWidth, spec ? spec.labelW * 72 : 200);
+  const height = width / aspectRatio;
+
+  if (lineObjects.length === 0 && !graphics && !barcode) {
+    box.innerHTML = '<div class="fe-preview-label empty-preview" style="width:' + width + 'px;min-height:' + height + 'px;"><span>Your text will appear here</span></div>';
     wf1UpdateContentNextBtn();
     return;
   }
-  
-  if (!hasContent && !hasSideContent) {
-    html = '<div class="preview-line align-left" style="font-size:11px; color:#999;">Your text will appear here</div>';
-  } else if (hasSideContent) {
-    // Build layout with graphics/QR on sides
-    html = '<div style="display:flex;align-items:center;width:100%;gap:6px;">';
-    
-    // Left side
-    if (barcodePosition === 'left' && qrDataUrl) {
+
+  // Build preview HTML using the same approach as the Full Editor
+  const linesHtml = renderLabelPreviewHtml(lineObjects);
+
+  // Vertical alignment
+  let justifyContent = 'center';
+  if (alignV === 'top') justifyContent = 'flex-start';
+  else if (alignV === 'bottom') justifyContent = 'flex-end';
+  else if (alignV === 'spread') justifyContent = 'space-between';
+
+  // Border styles
+  const borderColor = (border && border.color) || '#000';
+  const defaultBorder = '2px solid #888';
+  const bTop = border && border.top ? '2px solid ' + borderColor : defaultBorder;
+  const bBottom = border && border.bottom ? '2px solid ' + borderColor : defaultBorder;
+  const bLeft = border && border.left ? '2px solid ' + borderColor : defaultBorder;
+  const bRight = border && border.right ? '2px solid ' + borderColor : defaultBorder;
+
+  let html = '<div class="fe-preview-label" style="width:' + width + 'px;min-height:' + height + 'px;justify-content:' + justifyContent + ';border-top:' + bTop + ';border-bottom:' + bBottom + ';border-left:' + bLeft + ';border-right:' + bRight + ';">';
+
+  // Check for side content (graphics/QR)
+  const hasQR = barcode && barcode.enabled && barcode.type === 'qr';
+  const qrPosition = hasQR ? barcode.position : null;
+  const qrOnly = qrPosition === 'only';
+  const hasLeftGfx = graphics && graphics.left && graphics.left.data;
+  const hasRightGfx = graphics && graphics.right && graphics.right.data;
+  const hasLeftContent = hasLeftGfx || qrPosition === 'left';
+  const hasRightContent = hasRightGfx || qrPosition === 'right';
+
+  // Generate QR if needed
+  let qrDataUrl = null;
+  if (hasQR && barcode.data) {
+    qrDataUrl = generateQRDataURL(barcode.data, Math.min(height - 16, 80));
+  }
+
+  if (qrOnly && qrDataUrl) {
+    html += '<div style="display:flex;justify-content:center;align-items:center;width:100%;height:100%;"><img src="' + qrDataUrl + '" style="max-width:80px;max-height:80px;"></div>';
+  } else if (hasLeftContent || hasRightContent) {
+    html += '<div style="display:flex;align-items:center;width:100%;gap:6px;flex:1;">';
+    if (qrPosition === 'left' && qrDataUrl) {
       html += '<div style="flex-shrink:0;"><img src="' + qrDataUrl + '" style="width:40px;height:40px;"></div>';
     } else if (hasLeftGfx) {
-      const gfx = wf1FeSnapshot.graphics.left;
-      const size = gfx.size === 'S' ? 24 : gfx.size === 'L' ? 48 : 36;
-      html += '<div style="flex-shrink:0;"><img src="' + gfx.data + '" style="width:' + size + 'px;height:' + size + 'px;object-fit:contain;"></div>';
+      const gfx = graphics.left;
+      const sz = gfx.size === 'S' ? 24 : gfx.size === 'L' ? 48 : 36;
+      html += '<div style="flex-shrink:0;"><img src="' + gfx.data + '" style="width:' + sz + 'px;height:' + sz + 'px;object-fit:contain;"></div>';
     }
-    
-    // Text zone
     html += '<div style="flex:1;min-width:0;">' + linesHtml + '</div>';
-    
-    // Right side
-    if (barcodePosition === 'right' && qrDataUrl) {
+    if (qrPosition === 'right' && qrDataUrl) {
       html += '<div style="flex-shrink:0;"><img src="' + qrDataUrl + '" style="width:40px;height:40px;"></div>';
     } else if (hasRightGfx) {
-      const gfx = wf1FeSnapshot.graphics.right;
-      const size = gfx.size === 'S' ? 24 : gfx.size === 'L' ? 48 : 36;
-      html += '<div style="flex-shrink:0;"><img src="' + gfx.data + '" style="width:' + size + 'px;height:' + size + 'px;object-fit:contain;"></div>';
+      const gfx = graphics.right;
+      const sz = gfx.size === 'S' ? 24 : gfx.size === 'L' ? 48 : 36;
+      html += '<div style="flex-shrink:0;"><img src="' + gfx.data + '" style="width:' + sz + 'px;height:' + sz + 'px;object-fit:contain;"></div>';
     }
-    
     html += '</div>';
   } else {
-    html = linesHtml || '<div class="preview-line align-left" style="font-size:11px; color:#999;">Your text will appear here</div>';
+    html += linesHtml;
   }
-  
-  // Show rich formatting badge for styles that aren't visually shown in preview (borders, etc.)
-  if (hasContent && wf1FeSnapshot) {
-    const hasBorder = wf1FeSnapshot.border && (wf1FeSnapshot.border.top || wf1FeSnapshot.border.bottom || wf1FeSnapshot.border.left || wf1FeSnapshot.border.right);
-    
-    if (hasBorder) {
-      html += '<div class="wf1-rich-badge">🎨 Border styling will be applied when printed</div>';
-    }
-  }
-  
+
+  html += '</div>';
   box.innerHTML = html;
-  
+
   wf1UpdateContentNextBtn();
 }
 
@@ -25012,13 +25098,20 @@ function wf1GetEditorLines() {
           borders: snap.borders || ''
         });
       } else {
+        // Fall back to saved content lines for styles (underline, bold, etc.)
+        const saved = wf1ContentLines && wf1ContentLines[i - 1];
         lines.push({
           text: text,
           align: wf1LineAligns[i - 1],
           fontSize: wf1LineSizes[i - 1],
-          fontFamily: 'default',
-          bold: false, italic: false, underline: false, strikethrough: false,
-          color: '', fillColor: '', borders: ''
+          fontFamily: (saved && saved.fontFamily) || 'default',
+          bold: (saved && saved.bold) || false,
+          italic: (saved && saved.italic) || false,
+          underline: (saved && saved.underline) || false,
+          strikethrough: (saved && saved.strikethrough) || false,
+          color: (saved && saved.color) || '',
+          fillColor: (saved && saved.fillColor) || '',
+          borders: (saved && saved.borders) || ''
         });
       }
     }
@@ -26196,12 +26289,22 @@ function wf1RenderPreview() {
   html += '</div>';
   // === END SHEET LOADING INSTRUCTIONS ===
   
-  // Get any rich formatting from Full Editor snapshot
+  // Get any rich formatting from saved content or Full Editor snapshot
   let graphics = null;
   let border = null;
   let barcode = null;
   let alignV = 'center';
-  
+
+  if (wf1SelectedSavedTextId) {
+    const savedText = getSavedText(wf1SelectedSavedTextId);
+    if (savedText) {
+      graphics = savedText.graphics || null;
+      border = savedText.border || null;
+      barcode = savedText.barcode ? { ...savedText.barcode } : null;
+      alignV = savedText.alignV || 'center';
+    }
+  }
+
   if (wf1FeSnapshot) {
     graphics = wf1FeSnapshot.graphics || null;
     border = wf1FeSnapshot.border || null;
@@ -29497,7 +29600,7 @@ function safeLoad(key, defaultValue) {
 
 function exportAllData() {
   const data = {
-    version: '3.27.8',
+    version: '3.28.3',
     exportedAt: new Date().toISOString(),
     settings: settings,
     sheets: sheets,
@@ -29738,7 +29841,7 @@ async function startSyncShare() {
 
   // Prepare data
   const data = {
-    version: '3.27.8',
+    version: '3.28.3',
     exportedAt: new Date().toISOString(),
     sheets: sheets,
     activeSheetId: activeSheetId,
@@ -30091,7 +30194,7 @@ async function satelliteShareToPrimary() {
   const pendingTexts = savedTexts.filter(t => pending.includes(t.id));
 
   const data = {
-    version: '3.27.8',
+    version: '3.28.3',
     type: 'satellite_contribution',
     storeId: getOrCreateStoreId(),
     exportedAt: new Date().toISOString(),
@@ -30495,7 +30598,7 @@ async function primaryShareToSatellite() {
 
   // Prepare full state data
   const data = {
-    version: '3.27.8',
+    version: '3.28.3',
     type: 'primary_share',
     exportedAt: new Date().toISOString(),
     sheets: sheets,
@@ -30579,7 +30682,7 @@ async function primaryTransferRole() {
 
       // Prepare transfer data - includes full state + transfer flag
       const data = {
-        version: '3.27.8',
+        version: '3.28.3',
         type: 'primary_transfer',
         exportedAt: new Date().toISOString(),
         sheets: sheets,
@@ -30792,7 +30895,7 @@ function init() {
   
   // Log stats for debugging
   const stats = getDataStats();
-  console.log('LabelKeeper v3.20.1 initialized', stats);
+  console.log('LabelKeeper v3.28.3 initialized', stats);
 }
 
 // ========== PRINT CARD AUTH HELPERS (must be global — called from onAuthStateChanged) ==========
@@ -30825,6 +30928,40 @@ function closePrintCardSignInPrompt() {
   if (overlay) overlay.remove();
 }
 
+/**
+ * Shipping label — renders a full-bleed 4×6 image and auto-triggers print.
+ * The label image URL comes from the shipping provider (Shippo returns a PDF/PNG URL).
+ */
+function processShippingLabelSession(payload) {
+  const labelUrl = payload.labelImageUrl;
+  const orderId = payload.orderId || '';
+  const carrier = payload.carrier || '';
+
+  // Build a minimal print document — just the image at 4×6 full-bleed
+  const printHtml = '<!DOCTYPE html><html><head>' +
+    '<title>Shipping Label' + (orderId ? ' — ' + orderId : '') + '</title>' +
+    '<style>' +
+    '@page { size: 4in 6in; margin: 0; }' +
+    'html, body { margin: 0; padding: 0; width: 4in; height: 6in; overflow: hidden; }' +
+    'img { width: 4in; height: 6in; object-fit: contain; display: block; }' +
+    '@media print { html, body { width: 4in; height: 6in; } }' +
+    '</style></head><body>' +
+    '<img src="' + labelUrl + '" alt="Shipping Label" onload="setTimeout(function(){window.print();},500);">' +
+    '</body></html>';
+
+  // Open in a print iframe or new window
+  const printWin = window.open('', '_blank', 'width=420,height=650');
+  if (printWin) {
+    printWin.document.write(printHtml);
+    printWin.document.close();
+    showToast('Shipping label opened — ' + (carrier ? carrier + ' ' : '') + (orderId || ''), 'success');
+  } else {
+    // Popup blocked — fall back to opening the URL directly
+    window.open(labelUrl, '_blank');
+    showToast('Label opened in new tab. Use browser print for 4×6.', 'info');
+  }
+}
+
 async function processPrintCardSession(sessionId) {
   try {
     const resp = await fetch(LK_API_URL + '/sessions/' + sessionId);
@@ -30833,6 +30970,12 @@ async function processPrintCardSession(sessionId) {
       return;
     }
     const payload = await resp.json();
+
+    // Shipping label — full-bleed 4x6 image print
+    if (payload.type === 'shipping-label' && payload.labelImageUrl) {
+      processShippingLabelSession(payload);
+      return;
+    }
 
     // Same rendering logic as legacy printCard
     settings.lastLabelType = '5371';
