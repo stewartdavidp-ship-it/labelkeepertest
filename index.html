@@ -7,7 +7,7 @@
 <meta http-equiv="Pragma" content="no-cache">
 <meta http-equiv="Expires" content="0">
 <meta name="gs-app-id" content="labelkeeper">
-<meta name="version" content="3.29.0-test">
+<meta name="version" content="3.30.0-test">
 
 <!-- App Meta Tags -->
 <meta name="description" content="Print labels without wasting a single position. Track which spots on your label sheets have been used.">
@@ -7404,6 +7404,22 @@ body.dark-mode .wf1-narrowed-option.suggested::after {
   color: var(--text-muted);
   font-size: 14px;
 }
+.save-warning {
+  position: fixed; left: 12px; right: 12px; bottom: 12px; z-index: 10001;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 12px;
+  max-width: 720px; margin: 0 auto; padding: 12px 16px;
+  background: var(--warning-bg); color: var(--warning-text);
+  border: 1px solid var(--warning-border); border-radius: 8px;
+  font-size: 14px; line-height: 1.4; box-shadow: 0 4px 16px rgba(0,0,0,0.25);
+}
+.save-warning-text { flex: 1 1 260px; }
+@media (max-width: 767px) {
+  .save-warning { bottom: calc(76px + env(safe-area-inset-bottom, 0px)); } /* above the tab bar */
+}
+.save-warning button {
+  padding: 8px 14px; border: 1px solid currentColor; border-radius: 6px;
+  background: transparent; color: inherit; font: inherit; font-weight: 600; cursor: pointer;
+}
 </style>
 </head>
 <body>
@@ -7413,7 +7429,7 @@ body.dark-mode .wf1-narrowed-option.suggested::after {
   <header class="app-header">
     <div class="app-title">
       🏷️ LabelKeeper
-      <span class="version">v3.29.0-test</span>
+      <span class="version">v3.30.0-test</span>
     </div>
     <div class="header-actions">
       <div id="lkAuthUI"></div>
@@ -8934,7 +8950,7 @@ Examples:
     <div class="welcome-header">
       <div class="welcome-icon">🏷️</div>
       <div class="welcome-title">Welcome to LabelKeeper</div>
-      <div class="welcome-version">v3.29.0-test</div>
+      <div class="welcome-version">v3.30.0-test</div>
     </div>
     <div class="welcome-body">
       <div class="welcome-tagline">
@@ -9574,23 +9590,66 @@ const LOCAL_ONLY_SETTINGS = ['storeId', 'deviceRole'];
 
 // Firebase helper — write-through to cloud
 const cloudStore = {
+  paused: false,
+
   _ref(childKey) {
-    if (!lkCurrentUser) return null;
+    if (!lkCurrentUser || this.paused) return null;
     return lkDb.ref('labelkeeper/' + lkCurrentUser.uid + '/' + childKey);
   },
 
   save(childKey, data) {
+    try {
+      this._save(childKey, data);
+    } catch (e) {
+      // Firebase throws at once on data it can't store. The copy on this device is still saved.
+      this._writing[childKey] = false;
+      noteCloudSave(childKey, e);
+    }
+  },
+
+  _save(childKey, data) {
     const ref = this._ref(childKey);
     if (!ref) return;
     // Special handling for settings — strip device-local fields
     if (childKey === 'settings' && data && typeof data === 'object') {
       const cloudSettings = { ...data };
       LOCAL_ONLY_SETTINGS.forEach(k => delete cloudSettings[k]);
-      ref.set(cloudSettings).catch(e => console.warn('[Cloud] save failed:', childKey, e.message));
+      ref.set(JSON.parse(JSON.stringify(cloudSettings))).then(() => noteCloudSave(childKey, null), e => noteCloudSave(childKey, e));
       return;
     }
-    ref.set(data === undefined ? null : data)
-      .catch(e => console.warn('[Cloud] save failed:', childKey, e.message));
+    // Firebase refuses undefined values, so drop them first
+    const clean = data === undefined || data === null ? null : JSON.parse(JSON.stringify(data));
+    if (CLOUD_MERGE[childKey]) {
+      this._saveMerged(childKey, clean, ref);
+      return;
+    }
+    ref.set(clean).then(() => noteCloudSave(childKey, null), e => noteCloudSave(childKey, e));
+  },
+
+  // Lists that more than one device can change are combined with what is in the cloud,
+  // so a page left open on one device can't wipe out what another device added.
+  // One write at a time per list; if more saves arrive meanwhile, only the newest is sent.
+  _writing: {},
+  _waiting: {},
+  _saveMerged(childKey, data, ref) {
+    if (this._writing[childKey]) {
+      this._waiting[childKey] = { data, ref };
+      return;
+    }
+    this._writing[childKey] = true;
+    const done = err => {
+      // "set" means a write to the whole account (upload or clear) replaced this one
+      noteCloudSave(childKey, err && err.message === 'set' ? null : err);
+      this._writing[childKey] = false;
+      const next = this._waiting[childKey];
+      delete this._waiting[childKey];
+      if (next) this._saveMerged(childKey, next.data, next.ref);
+    };
+    ref.transaction(current => {
+      const merged = JSON.parse(JSON.stringify(CLOUD_MERGE[childKey](data, current)));
+      return current !== null && sameData(merged, current) ? undefined : merged; // undefined = nothing to write
+    }, undefined, false)
+      .then(() => done(null), done);
   },
 
   async loadAll() {
@@ -9601,10 +9660,224 @@ const cloudStore = {
   },
 
   async clear() {
+    this._waiting = {}; // saves from before the clear must not bring the data back
     if (!lkCurrentUser) return;
     await lkDb.ref('labelkeeper/' + lkCurrentUser.uid).set(null);
   }
 };
+
+// ========== COMBINING DEVICE AND CLOUD COPIES ==========
+// Each sheet, label and stock count carries updatedAt, set by noteChanges() when it is saved.
+// The newer copy wins. Things deleted on purpose are remembered in deletedItems, so they
+// stay deleted; anything merely missing from one side is kept.
+
+const DELETED_ITEMS_KEY = 'lk_deletedItems';
+const CLOUD_USER_KEY = 'lk_cloudUser';  // the account this browser's data was last combined with
+const MAX_DELETED_ITEMS = 1000;         // per list, newest kept
+let deletedItems = { sheets: {}, texts: {}, inventory: {}, printHistoryClearedAt: 0 };
+
+function asList(value) {
+  if (!value) return [];
+  return (Array.isArray(value) ? value : Object.values(value)).filter(v => v !== null && v !== undefined);
+}
+
+// Same content? Firebase drops empty lists and stores lists as numbered items, so ignore both.
+function sameData(a, b) {
+  const plain = v => {
+    if (v === null || v === undefined) return undefined;
+    if (typeof v !== 'object') return v;
+    const out = {};
+    for (const key of Object.keys(v).sort()) {
+      const inner = plain(v[key]);
+      if (inner !== undefined) out[key] = inner;
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+  };
+  return JSON.stringify(plain(a)) === JSON.stringify(plain(b));
+}
+
+// Stock types share their ids with every account and device. One with no date was put there by an
+// older LabelKeeper, which doesn't know it was deleted elsewhere, so keep it and date it.
+function dateStock(items) {
+  return Object.fromEntries(Object.entries(items || {}).map(([type, item]) =>
+    [type, item && !item.updatedAt ? { ...item, updatedAt: (deletedItems.inventory[type] || 0) + 1 } : item]));
+}
+
+// Something this browser deleted is back in its storage, so it was put back there, for example
+// from a backup in an older LabelKeeper. Date it, so the old deletion no longer applies.
+function keepPutBackItems(kind) {
+  for (const [id, item] of Object.entries(trackedItems(kind))) {
+    if (item && deletedItems[kind][id] && wasDeleted(kind, id, item)) item.updatedAt = Date.now();
+  }
+}
+
+function wasDeleted(kind, id, item) {
+  const deletedAt = deletedItems[kind][id] || 0;
+  return deletedAt > 0 && deletedAt >= (item.updatedAt || 0);
+}
+
+// Combine two { id: item } maps. pickBoth decides when both sides have the item.
+function mergeById(kind, local, cloud, pickBoth) {
+  const merged = {};
+  for (const id of new Set([...Object.keys(cloud), ...Object.keys(local)])) {
+    const mine = local[id], theirs = cloud[id];
+    const item = mine && theirs ? pickBoth(mine, theirs) : (mine || theirs);
+    if (item && !wasDeleted(kind, id, item)) merged[id] = item;
+  }
+  return merged;
+}
+
+function pickNewer(mine, theirs) {
+  return (mine.updatedAt || 0) > (theirs.updatedAt || 0) ? mine : theirs;
+}
+
+// Used spots are combined one by one, because each device may know about prints the other
+// doesn't. spotTimes holds when a spot last changed: positive = used, negative = freed.
+// clearedAt is when the whole sheet was set again (reset, split), which outdates older changes.
+// For a spot with no record on either side, used wins: a wasted label beats a double print.
+function spotState(sheet, printed, i) {
+  const used = printed.has(i);
+  const stamp = (sheet.spotTimes || {})[i] || 0;
+  let time = Math.abs(stamp), says = stamp > 0;
+  if ((sheet.clearedAt || 0) > time) {
+    time = sheet.clearedAt;
+    says = false;
+  }
+  // An older LabelKeeper changes spots without dating them, so its change came after the date
+  if (time > 0 && says !== used) time++;
+  return { used, time };
+}
+
+function mergeSheetCopies(mine, theirs) {
+  const merged = { ...pickNewer(mine, theirs) };
+  const minePrinted = new Set(asList(mine.printed)), theirPrinted = new Set(asList(theirs.printed));
+  const clearedAt = Math.max(mine.clearedAt || 0, theirs.clearedAt || 0);
+  const total = getSpec(merged.labelType) ? getPoolSize(merged) : Infinity; // a split makes a group smaller
+  const spots = new Set([...minePrinted, ...theirPrinted,
+    ...Object.keys(mine.spotTimes || {}).map(Number), ...Object.keys(theirs.spotTimes || {}).map(Number)]);
+  const printed = [], spotTimes = {};
+  for (const i of [...spots].filter(i => i < total).sort((a, b) => a - b)) {
+    const a = spotState(mine, minePrinted, i), b = spotState(theirs, theirPrinted, i);
+    const time = Math.max(a.time, b.time);
+    const used = (a.time === time && a.used) || (b.time === time && b.used);
+    if (used) printed.push(i);
+    if (used ? time > 0 : time > clearedAt) spotTimes[i] = used ? time : -time;
+  }
+  merged.printed = printed;
+  delete merged.spotTimes;
+  delete merged.clearedAt;
+  if (Object.keys(spotTimes).length > 0) merged.spotTimes = spotTimes;
+  if (clearedAt > 0) merged.clearedAt = clearedAt;
+  return merged;
+}
+
+// Say exactly which spots are used on a sheet, whatever was recorded before
+function setSheetSpots(sh, printed) {
+  sh.printed = printed;
+  sh.clearedAt = Date.now();
+  delete sh.spotTimes;
+}
+
+function mergeTexts(local, cloud) {
+  const keyed = list => {
+    const map = {};
+    asList(list).forEach(t => { map[t.id || JSON.stringify(t)] = t; });
+    return map;
+  };
+  return Object.values(mergeById('texts', keyed(local), keyed(cloud), pickNewer));
+}
+
+// Combine two lists of records that never change once written
+function mergeRecords(local, cloud, keyOf) {
+  const map = new Map();
+  [...asList(cloud), ...asList(local)].forEach(r => { map.set(keyOf(r), r); });
+  return [...map.values()];
+}
+
+// How each list is combined. Both arguments may be empty; the result is what to store.
+const CLOUD_MERGE = {
+  sheets: (local, cloud) => mergeById('sheets', local || {}, cloud || {}, mergeSheetCopies),
+  texts: mergeTexts,
+  inventory: (local, cloud) => mergeById('inventory', dateStock(local), dateStock(cloud), pickNewer),
+  inventoryHistory: (local, cloud) => mergeRecords(local, cloud, e => e.ts + '|' + e.type + '|' + e.action + '|' + e.delta)
+    .sort((a, b) => a.ts - b.ts).slice(-500),
+  printHistory: (local, cloud) => mergeRecords(local, cloud, e => e.id || JSON.stringify(e))
+    .filter(e => (e.timestamp || 0) > (deletedItems.printHistoryClearedAt || 0) || (e.restoredAt || 0) >= (deletedItems.printHistoryClearedAt || Infinity))
+    .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0)).slice(0, 100),
+  jobHistory: (local, cloud) => mergeRecords(local, cloud, e => e.id || JSON.stringify(e))
+    .sort((a, b) => (b.completedAt || b.cancelledAt || 0) - (a.completedAt || a.cancelledAt || 0)).slice(0, 50),
+  customTokens: (local, cloud) => mergeRecords(local, cloud, t => typeof t === 'string' ? t : JSON.stringify(t)),
+  savedLists: (local, cloud) => mergeRecords(local, cloud, l => l.id || JSON.stringify(l)),
+  deletedItems: (local, cloud) => mergeDeletedItems(local, cloud)
+};
+
+function mergeDeletedItems(a, b) {
+  a = a || {}; b = b || {};
+  const merged = { printHistoryClearedAt: Math.max(a.printHistoryClearedAt || 0, b.printHistoryClearedAt || 0) };
+  for (const kind of ['sheets', 'texts', 'inventory']) {
+    const all = { ...(a[kind] || {}) };
+    for (const [id, at] of Object.entries(b[kind] || {})) all[id] = Math.max(all[id] || 0, at);
+    merged[kind] = Object.fromEntries(Object.entries(all).sort((x, y) => y[1] - x[1]).slice(0, MAX_DELETED_ITEMS));
+  }
+  return merged;
+}
+
+// What each list looked like when it was last loaded or saved, to spot changes and deletions
+const lastSaved = {};
+
+function trackedItems(kind) {
+  if (kind === 'texts') return Object.fromEntries(savedTexts.filter(t => t && t.id).map(t => [t.id, t]));
+  return kind === 'sheets' ? sheets : inventory;
+}
+
+function rememberSaved(kind) {
+  lastSaved[kind] = new Map(Object.entries(trackedItems(kind)).map(([id, item]) => [id, JSON.stringify(item)]));
+}
+
+function dateSpotChanges(sheet, old, now) {
+  if (sheet.clearedAt !== old.clearedAt) return; // setSheetSpots() covers every spot
+  const before = new Set(asList(old.printed)), after = new Set(asList(sheet.printed));
+  const changed = [...new Set([...before, ...after])].filter(i => before.has(i) !== after.has(i));
+  if (changed.length === 0) return;
+  sheet.spotTimes = { ...(sheet.spotTimes || {}) };
+  changed.forEach(i => { sheet.spotTimes[i] = after.has(i) ? now : -now; });
+}
+
+// Call just before saving: date-stamps what changed and records what was deleted
+function noteChanges(kind) {
+  const before = lastSaved[kind] || new Map();
+  const items = trackedItems(kind);
+  const now = Date.now();
+  let deletions = false;
+  for (const [id, item] of Object.entries(items)) {
+    const old = before.get(id);
+    if (old === JSON.stringify(item)) continue;
+    item.updatedAt = now;
+    if (kind === 'sheets' && old) dateSpotChanges(item, JSON.parse(old), now);
+  }
+  for (const id of before.keys()) {
+    if (!items[id]) {
+      deletedItems[kind][id] = now;
+      deletions = true;
+    }
+  }
+  rememberSaved(kind);
+  if (deletions) saveDeletedItems();
+}
+
+function loadDeletedItems() {
+  try {
+    deletedItems = mergeDeletedItems(JSON.parse(localStorage.getItem(DELETED_ITEMS_KEY) || '{}'), {});
+  } catch(e) {}
+}
+
+function saveDeletedItems() {
+  const ours = deletedItems;
+  loadDeletedItems(); // another tab may have added to it
+  deletedItems = mergeDeletedItems(ours, deletedItems);
+  saveLocal(DELETED_ITEMS_KEY, JSON.stringify(deletedItems));
+  cloudStore.save('deletedItems', deletedItems);
+}
 
 // ========== AUTH ==========
 async function lkSignIn() {
@@ -9635,15 +9908,19 @@ function lkSignOut() {
 lkAuth.onAuthStateChanged(async (user) => {
   lkCurrentUser = user;
   lkCloudSyncEnabled = !!user;
+  cloudStore.paused = !!user && isOtherAccount(user); // loadFromCloud() asks, then sends
+  unsavedCloud.clear();
   updateAuthUI();
 
   if (user) {
     console.log('[Auth] Signed in:', user.email);
     try {
       await loadFromCloud();
+      if (lkCurrentUser !== user) return; // signed out while loading
       showToast('Synced from cloud', 'success');
     } catch (e) {
       console.warn('[Auth] Cloud load failed, using local data:', e.message);
+      if (cloudStore.paused) noteCloudSave('all', e);
     }
   } else {
     console.log('[Auth] Signed out');
@@ -9666,63 +9943,97 @@ lkAuth.onAuthStateChanged(async (user) => {
   }
 });
 
+function isOtherAccount(user) {
+  const lastUser = localStorage.getItem(CLOUD_USER_KEY);
+  return !!lastUser && lastUser !== user.uid;
+}
+
+function hasLocalData() {
+  return !!activeJob || [Object.keys(sheets), savedTexts, Object.keys(inventory), inventoryHistory, printHistory,
+    jobHistory, customTokens, window.savedLists || []].some(list => list.length > 0);
+}
+
 async function loadFromCloud() {
   const cloudData = await cloudStore.loadAll();
+  const user = lkCurrentUser;
+  if (!user) return;
+
+  // Data left here by a different account is only added to this one if the person says so.
+  // Until they answer, cloudStore stays paused, so nothing is sent.
+  const fromOtherAccount = isOtherAccount(user);
+  if (fromOtherAccount && hasLocalData()) {
+    const add = await new Promise(resolve => showConfirm(
+      'This browser has labels from a different account. Add them to this account too?\n\nCancel signs you out and changes nothing.',
+      'Labels From Another Account', 'Add them', false, resolve));
+    if (lkCurrentUser !== user) return;
+    if (!add) {
+      lkCurrentUser = null;
+      lkAuth.signOut();
+      return;
+    }
+  }
+  if (fromOtherAccount) {
+    // What was deleted from the other account says nothing about this one
+    deletedItems = mergeDeletedItems({}, {});
+    saveLocal(DELETED_ITEMS_KEY, JSON.stringify(deletedItems));
+    if (cloudData) {
+      // This account's own stock counts and open job win
+      inventory = { ...inventory, ...(cloudData.inventory || {}) };
+      if (cloudData.activeJob) activeJob = null;
+    }
+  }
+  cloudStore.paused = false;
+  saveLocal(CLOUD_USER_KEY, user.uid);
 
   if (!cloudData) {
-    // First login — upload localStorage to Firebase
+    // First login — upload this device's data to Firebase
     console.log('[Cloud] No cloud data found. Uploading local data...');
     await uploadAllToCloud();
     return;
   }
 
-  // Cloud has data — merge with local
-  // Sheets: merge cloud + local (preserves local sheets that don't exist in cloud yet)
-  if (cloudData.sheets) {
-    const localSheets = sheets || {};
-    const cloudSheets = cloudData.sheets;
-    // Start with cloud sheets, then add any local-only sheets
-    const merged = { ...cloudSheets };
-    let localOnlyCount = 0;
-    for (const [id, sh] of Object.entries(localSheets)) {
-      if (!merged[id]) {
-        merged[id] = sh;
-        localOnlyCount++;
-      }
-    }
-    sheets = merged;
-    localStorage.setItem(SHEETS_KEY, JSON.stringify(sheets));
-    // Upload merged sheets back to cloud if we found local-only sheets
-    if (localOnlyCount > 0) {
-      console.log('[Cloud] Merged', localOnlyCount, 'local-only sheets into cloud');
-      cloudStore.save('sheets', sheets);
-    }
+  // Combine what is here with what is in the cloud, then store the result in both places
+  deletedItems = mergeDeletedItems(deletedItems, cloudData.deletedItems);
+  sheets = CLOUD_MERGE.sheets(sheets, cloudData.sheets);
+  normalizeSheets();
+  savedTexts = CLOUD_MERGE.texts(savedTexts, cloudData.texts);
+  inventory = CLOUD_MERGE.inventory(inventory, cloudData.inventory);
+  inventoryHistory = CLOUD_MERGE.inventoryHistory(inventoryHistory, cloudData.inventoryHistory);
+  printHistory = CLOUD_MERGE.printHistory(printHistory, cloudData.printHistory);
+  jobHistory = CLOUD_MERGE.jobHistory(jobHistory, cloudData.jobHistory);
+  customTokens = CLOUD_MERGE.customTokens(customTokens, cloudData.customTokens);
+  window.savedLists = CLOUD_MERGE.savedLists(window.savedLists, cloudData.savedLists);
+  activeJob = mergeActiveJob(activeJob, cloudData.activeJob);
+  if (cloudData.activeSheet && sheets[cloudData.activeSheet]) activeSheetId = cloudData.activeSheet;
+  if (!sheets[activeSheetId]) activeSheetId = Object.keys(sheets)[0] || null;
+
+  // Both copies are now the same, so nothing here counts as a new change
+  ['sheets', 'texts', 'inventory'].forEach(rememberSaved);
+  const combined = [
+    ['deletedItems', DELETED_ITEMS_KEY, deletedItems],
+    ['sheets', SHEETS_KEY, sheets],
+    ['texts', TEXTS_KEY, savedTexts],
+    ['inventory', INVENTORY_KEY, inventory],
+    ['inventoryHistory', INVENTORY_HISTORY_KEY, inventoryHistory],
+    ['printHistory', PRINT_HISTORY_KEY, printHistory],
+    ['jobHistory', JOB_HISTORY_KEY, jobHistory],
+    ['customTokens', CUSTOM_TOKENS_KEY, customTokens],
+    ['savedLists', 'lk_savedLists', window.savedLists],
+    ['activeJob', ACTIVE_JOB_KEY, activeJob]
+  ];
+  for (const [childKey, storageKey, data] of combined) {
+    saveLocal(storageKey, JSON.stringify(data));
+    if (!sameData(data, cloudData[childKey])) cloudStore.save(childKey, data);
   }
-  if (cloudData.activeSheet !== undefined) { activeSheetId = cloudData.activeSheet; localStorage.setItem(ACTIVE_KEY, activeSheetId || ''); }
-  if (cloudData.texts) {
-    const cloudTexts = Array.isArray(cloudData.texts) ? cloudData.texts : Object.values(cloudData.texts);
-    console.log('[Cloud] loaded texts from Firebase, count:', cloudTexts.length, 'isArray:', Array.isArray(cloudData.texts));
-    savedTexts = cloudTexts;
-    localStorage.setItem(TEXTS_KEY, JSON.stringify(savedTexts));
-  }
+  saveLocal(ACTIVE_KEY, activeSheetId || '');
+  noteCloudSave('all', null);
   if (cloudData.settings) {
     // Merge cloud settings but preserve device-local fields
     const localOnly = {};
     LOCAL_ONLY_SETTINGS.forEach(k => { localOnly[k] = settings[k]; });
     settings = { ...settings, ...cloudData.settings, ...localOnly };
-    localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+    saveLocal(SETTINGS_KEY, JSON.stringify(settings));
   }
-  if (cloudData.inventory) { inventory = cloudData.inventory; localStorage.setItem(INVENTORY_KEY, JSON.stringify(inventory)); }
-  if (cloudData.inventoryHistory) { inventoryHistory = cloudData.inventoryHistory; localStorage.setItem(INVENTORY_HISTORY_KEY, JSON.stringify(inventoryHistory)); }
-  if (cloudData.activeJob !== undefined) {
-    activeJob = cloudData.activeJob;
-    if (activeJob) localStorage.setItem(ACTIVE_JOB_KEY, JSON.stringify(activeJob));
-    else localStorage.removeItem(ACTIVE_JOB_KEY);
-  }
-  if (cloudData.jobHistory) { jobHistory = cloudData.jobHistory; localStorage.setItem(JOB_HISTORY_KEY, JSON.stringify(jobHistory)); }
-  if (cloudData.printHistory) { printHistory = cloudData.printHistory; localStorage.setItem(PRINT_HISTORY_KEY, JSON.stringify(printHistory)); }
-  if (cloudData.customTokens) { customTokens = cloudData.customTokens; localStorage.setItem(CUSTOM_TOKENS_KEY, JSON.stringify(customTokens)); }
-  if (cloudData.savedLists) { window.savedLists = cloudData.savedLists; localStorage.setItem('lk_savedLists', JSON.stringify(cloudData.savedLists)); }
   if (cloudData.learningData) {
     learningData = cloudData.learningData;
     // Ensure structure matches expected shape (Firebase may omit empty sub-objects)
@@ -9730,7 +10041,7 @@ async function loadFromCloud() {
     if (!learningData.acceptances) learningData.acceptances = {};
     if (!learningData.preferences) learningData.preferences = {};
     if (!learningData.stats) learningData.stats = { totalCorrections: 0, totalAcceptances: 0, lastUpdated: Date.now() };
-    localStorage.setItem(LEARNING_KEY, JSON.stringify(learningData));
+    saveLocal(LEARNING_KEY, JSON.stringify(learningData));
   }
 
   // Re-apply theme and re-render
@@ -9745,32 +10056,39 @@ async function loadFromCloud() {
   }
 }
 
-async function uploadAllToCloud() {
-  const uploads = {};
-  try { const v = localStorage.getItem(SHEETS_KEY); if (v) uploads.sheets = JSON.parse(v); } catch(e) {}
-  try { const v = localStorage.getItem(ACTIVE_KEY); if (v) uploads.activeSheet = v; } catch(e) {}
-  try { const v = localStorage.getItem(TEXTS_KEY); if (v) uploads.texts = JSON.parse(v); } catch(e) {}
-  try {
-    const v = localStorage.getItem(SETTINGS_KEY);
-    if (v) {
-      const s = JSON.parse(v);
-      const cloudSettings = { ...s };
-      LOCAL_ONLY_SETTINGS.forEach(k => delete cloudSettings[k]);
-      uploads.settings = cloudSettings;
-    }
-  } catch(e) {}
-  try { const v = localStorage.getItem(INVENTORY_KEY); if (v) uploads.inventory = JSON.parse(v); } catch(e) {}
-  try { const v = localStorage.getItem(INVENTORY_HISTORY_KEY); if (v) uploads.inventoryHistory = JSON.parse(v); } catch(e) {}
-  try { const v = localStorage.getItem(ACTIVE_JOB_KEY); if (v) uploads.activeJob = JSON.parse(v); } catch(e) {}
-  try { const v = localStorage.getItem(JOB_HISTORY_KEY); if (v) uploads.jobHistory = JSON.parse(v); } catch(e) {}
-  try { const v = localStorage.getItem(PRINT_HISTORY_KEY); if (v) uploads.printHistory = JSON.parse(v); } catch(e) {}
-  try { const v = localStorage.getItem(CUSTOM_TOKENS_KEY); if (v) uploads.customTokens = JSON.parse(v); } catch(e) {}
-  try { const v = localStorage.getItem('lk_savedLists'); if (v) uploads.savedLists = JSON.parse(v); } catch(e) {}
-  try { const v = localStorage.getItem(LEARNING_KEY); if (v) uploads.learningData = JSON.parse(v); } catch(e) {}
+// Only one batch job can be active. The same job on two devices keeps every printed row;
+// a finished job stays finished; otherwise the newer job is the one to show.
+function mergeActiveJob(mine, theirs) {
+  const open = job => job && !jobHistory.some(h => h.id === job.id) ? job : null;
+  mine = open(mine); theirs = open(theirs);
+  if (!mine || !theirs) return normalizeJob(mine || theirs);
+  if (mine.id !== theirs.id) return normalizeJob((mine.createdAt || 0) > (theirs.createdAt || 0) ? mine : theirs);
+  return normalizeJob({ ...theirs, printedRowIndices: [...new Set([...asList(mine.printedRowIndices), ...asList(theirs.printedRowIndices)])] });
+}
 
-  if (Object.keys(uploads).length > 0) {
-    await lkDb.ref('labelkeeper/' + lkCurrentUser.uid).set(uploads);
-    console.log('[Cloud] Uploaded', Object.keys(uploads).length, 'data keys');
+// Firebase drops empty lists and blank rows, so put them back. Rows are looked up by number.
+function normalizeJob(job) {
+  if (!job) return null;
+  const rows = job.list || [];
+  const count = job.rowCount || Math.max(0, ...Object.keys(rows).map(i => Number(i) + 1));
+  const list = Array.from({ length: count }, (_, i) => rows[i] || {});
+  return { ...job, list, sheetIds: asList(job.sheetIds), printedRowIndices: asList(job.printedRowIndices) };
+}
+
+async function uploadAllToCloud() {
+  const cloudSettings = { ...settings };
+  LOCAL_ONLY_SETTINGS.forEach(k => delete cloudSettings[k]);
+  const uploads = {
+    deletedItems, sheets, activeSheet: activeSheetId || '', texts: savedTexts, settings: cloudSettings,
+    inventory, inventoryHistory, activeJob, jobHistory, printHistory, customTokens,
+    savedLists: window.savedLists || [], learningData
+  };
+  try {
+    await lkDb.ref('labelkeeper/' + lkCurrentUser.uid).set(JSON.parse(JSON.stringify(uploads)));
+    noteCloudSave('all', null);
+  } catch (e) {
+    noteCloudSave('all', e);
+    throw e;
   }
 }
 
@@ -9791,6 +10109,7 @@ function updateAuthUI() {
 
   // Update settings modal cloud section if visible
   updateCloudSettingsUI();
+  updateSaveWarning();
 }
 
 function showCloudAccountMenu() {
@@ -11974,7 +12293,7 @@ function saveLearningData() {
   try {
     if (!learningData) learningData = createLearningData();
     learningData.stats.lastUpdated = Date.now();
-    localStorage.setItem(LEARNING_KEY, JSON.stringify(learningData));
+    saveLocal(LEARNING_KEY, JSON.stringify(learningData));
     cloudStore.save('learningData', learningData);
   } catch (e) {
     console.warn('[Phase 4] Failed to save learning data:', e);
@@ -13606,6 +13925,63 @@ The user can paste this format directly into LabelKeeper for instant preview and
 // DATA PERSISTENCE
 // ============================================================================
 
+// Save to this browser. If the browser refuses (usually because storage is full), keep the
+// text, say so on screen, and try again after the next save that works.
+const unsavedLocal = new Map();
+const unsavedCloud = new Set();
+
+function saveLocal(key, text) {
+  try {
+    localStorage.setItem(key, text);
+    unsavedLocal.delete(key);
+  } catch(e) {
+    console.error('[Storage] save failed:', key, e.name);
+    unsavedLocal.set(key, text);
+  }
+  for (const [otherKey, otherText] of [...unsavedLocal]) {
+    if (otherKey === key) continue;
+    try {
+      localStorage.setItem(otherKey, otherText);
+      unsavedLocal.delete(otherKey);
+    } catch(e) {}
+  }
+  updateSaveWarning();
+}
+
+function noteCloudSave(childKey, err) {
+  if (err) {
+    console.error('[Cloud] save failed:', childKey, err.message);
+    unsavedCloud.add(childKey);
+  } else {
+    unsavedCloud.delete(childKey);
+  }
+  updateSaveWarning();
+}
+
+// A bar that stays up while something is not saved. A short pop-up would be easy to miss.
+function updateSaveWarning() {
+  let bar = document.getElementById('saveWarning');
+  const message = unsavedLocal.size > 0
+    ? 'This browser is out of storage, so your latest changes are not saved here. Download a backup, then delete labels or pictures you no longer need.'
+    : unsavedCloud.size > 0 && lkCurrentUser
+      ? 'Your latest changes are saved on this device but not in your account. They will be sent the next time you save or open LabelKeeper.'
+      : '';
+  if (!message) {
+    if (bar) bar.remove();
+    return;
+  }
+  if (!bar) {
+    bar = document.createElement('div');
+    bar.id = 'saveWarning';
+    bar.className = 'save-warning';
+    bar.setAttribute('role', 'alert');
+    bar.innerHTML = '<span class="save-warning-text"></span><button type="button" onclick="exportAllData()">Download backup</button>';
+    document.body.appendChild(bar);
+  }
+  const text = bar.querySelector('.save-warning-text');
+  if (text.textContent !== message) text.textContent = message;
+}
+
 // ========== SETTINGS ==========
 function loadSettings() {
   try {
@@ -13627,15 +14003,29 @@ function loadSettings() {
 }
 
 function saveSettings() {
-  try {
-    localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
-    localStorage.setItem(THEME_KEY, settings.darkMode ? 'dark' : 'light');
-    cloudStore.save('settings', settings);
-  } catch(e) {}
+  saveLocal(SETTINGS_KEY, JSON.stringify(settings));
+  saveLocal(THEME_KEY, settings.darkMode ? 'dark' : 'light');
+  cloudStore.save('settings', settings);
 }
 
 // ========== SHEETS ==========
+// Fill in fields that older data or Firebase may leave out
+function normalizeSheets() {
+  for (const [id, sh] of Object.entries(sheets)) {
+    if (!sh.id) sh.id = id;  // Ensure id property exists
+    if (!sh.labelType) sh.labelType = '5160';
+    if (!sh.texts) sh.texts = {};
+    if (!sh.sheetCount) sh.sheetCount = 1;
+    if (!sh.printed) sh.printed = [];
+    for (const entry of Object.values(sh.texts)) {
+      if (!entry.placement) entry.placement = 'next';
+    }
+  }
+}
+
 function loadSheets() {
+  // What is in memory is newer than storage if the last save didn't fit
+  if (unsavedLocal.has(SHEETS_KEY)) return;
   try {
     const s = localStorage.getItem(SHEETS_KEY);
     if (s) sheets = JSON.parse(s);
@@ -13656,17 +14046,9 @@ function loadSheets() {
     } catch(e) {}
   }
   
-  // Ensure data consistency
-  for (const [id, sh] of Object.entries(sheets)) {
-    if (!sh.id) sh.id = id;  // Ensure id property exists
-    if (!sh.labelType) sh.labelType = '5160';
-    if (!sh.texts) sh.texts = {};
-    if (!sh.sheetCount) sh.sheetCount = 1;
-    if (!sh.printed) sh.printed = [];
-    for (const entry of Object.values(sh.texts)) {
-      if (!entry.placement) entry.placement = 'next';
-    }
-  }
+  normalizeSheets();
+  keepPutBackItems('sheets');
+  rememberSaved('sheets');
   
   // Set active sheet if none
   if (!activeSheetId || !sheets[activeSheetId]) {
@@ -13677,12 +14059,11 @@ function loadSheets() {
 }
 
 function saveSheets() {
-  try {
-    localStorage.setItem(SHEETS_KEY, JSON.stringify(sheets));
-    localStorage.setItem(ACTIVE_KEY, activeSheetId || '');
-    cloudStore.save('sheets', sheets);
-    cloudStore.save('activeSheet', activeSheetId || '');
-  } catch(e) {}
+  noteChanges('sheets');
+  saveLocal(SHEETS_KEY, JSON.stringify(sheets));
+  saveLocal(ACTIVE_KEY, activeSheetId || '');
+  cloudStore.save('sheets', sheets);
+  cloudStore.save('activeSheet', activeSheetId || '');
 }
 
 // ========== SAVED TEXTS ==========
@@ -13691,27 +14072,14 @@ function loadSavedTexts() {
     const s = localStorage.getItem(TEXTS_KEY);
     if (s) savedTexts = JSON.parse(s);
   } catch(e) {}
+  keepPutBackItems('texts');
+  rememberSaved('texts');
 }
 
 function saveSavedTexts() {
-  try {
-    localStorage.setItem(TEXTS_KEY, JSON.stringify(savedTexts));
-    const ref = cloudStore._ref('texts');
-    if (ref) {
-      // Scrub undefined values — Firebase rejects them
-      const clean = JSON.parse(JSON.stringify(savedTexts));
-      ref.set(clean).then(() => {
-        console.log('[Cloud] texts saved successfully, count:', savedTexts.length);
-      }).catch(e => {
-        console.error('[Cloud] texts save FAILED:', e.message);
-        showToast('Cloud save failed: ' + e.message, 'error');
-      });
-    } else {
-      console.warn('[Cloud] texts save skipped — not signed in');
-    }
-  } catch(e) {
-    console.error('[Cloud] texts save exception:', e.message);
-  }
+  noteChanges('texts');
+  saveLocal(TEXTS_KEY, JSON.stringify(savedTexts));
+  cloudStore.save('texts', savedTexts);
 }
 
 // ========== INVENTORY ==========
@@ -13720,13 +14088,14 @@ function loadInventory() {
     const s = localStorage.getItem(INVENTORY_KEY);
     if (s) inventory = JSON.parse(s);
   } catch(e) {}
+  keepPutBackItems('inventory');
+  rememberSaved('inventory');
 }
 
 function saveInventory() {
-  try {
-    localStorage.setItem(INVENTORY_KEY, JSON.stringify(inventory));
-    cloudStore.save('inventory', inventory);
-  } catch(e) {}
+  noteChanges('inventory');
+  saveLocal(INVENTORY_KEY, JSON.stringify(inventory));
+  cloudStore.save('inventory', inventory);
 }
 
 // G8: Inventory history tracking
@@ -13738,10 +14107,8 @@ function loadInventoryHistory() {
 }
 
 function saveInventoryHistory() {
-  try {
-    localStorage.setItem(INVENTORY_HISTORY_KEY, JSON.stringify(inventoryHistory));
-    cloudStore.save('inventoryHistory', inventoryHistory);
-  } catch(e) {}
+  saveLocal(INVENTORY_HISTORY_KEY, JSON.stringify(inventoryHistory));
+  cloudStore.save('inventoryHistory', inventoryHistory);
 }
 
 function addInventoryEvent(typeId, action, delta, newStock) {
@@ -13853,14 +14220,14 @@ function loadActiveJob() {
 }
 
 function saveActiveJob() {
-  try {
-    if (activeJob) {
-      localStorage.setItem(ACTIVE_JOB_KEY, JSON.stringify(activeJob));
-    } else {
-      localStorage.removeItem(ACTIVE_JOB_KEY);
-    }
-    cloudStore.save('activeJob', activeJob);
-  } catch(e) {}
+  if (activeJob) {
+    activeJob.rowCount = activeJob.list.length;
+    saveLocal(ACTIVE_JOB_KEY, JSON.stringify(activeJob));
+  } else {
+    localStorage.removeItem(ACTIVE_JOB_KEY);
+    unsavedLocal.delete(ACTIVE_JOB_KEY);
+  }
+  cloudStore.save('activeJob', activeJob);
 }
 
 function hasActiveJob() {
@@ -13879,10 +14246,8 @@ function loadJobHistory() {
 }
 
 function saveJobHistory() {
-  try {
-    localStorage.setItem(JOB_HISTORY_KEY, JSON.stringify(jobHistory));
-    cloudStore.save('jobHistory', jobHistory);
-  } catch(e) {}
+  saveLocal(JOB_HISTORY_KEY, JSON.stringify(jobHistory));
+  cloudStore.save('jobHistory', jobHistory);
 }
 
 // ========== PRINT HISTORY (v2 new) ==========
@@ -13894,10 +14259,8 @@ function loadPrintHistory() {
 }
 
 function savePrintHistory() {
-  try {
-    localStorage.setItem(PRINT_HISTORY_KEY, JSON.stringify(printHistory));
-    cloudStore.save('printHistory', printHistory);
-  } catch(e) {}
+  saveLocal(PRINT_HISTORY_KEY, JSON.stringify(printHistory));
+  cloudStore.save('printHistory', printHistory);
 }
 
 function addPrintHistoryEntry(entry) {
@@ -13922,10 +14285,8 @@ function loadCustomTokens() {
 }
 
 function saveCustomTokens() {
-  try {
-    localStorage.setItem(CUSTOM_TOKENS_KEY, JSON.stringify(customTokens));
-    cloudStore.save('customTokens', customTokens);
-  } catch(e) {}
+  saveLocal(CUSTOM_TOKENS_KEY, JSON.stringify(customTokens));
+  cloudStore.save('customTokens', customTokens);
 }
 
 // ============================================================================
@@ -14186,7 +14547,7 @@ function cloneSavedText(id, newName) {
 
 function exportAllDataJSON() {
   const data = {
-    version: '3.29.0-test',
+    version: '3.30.0-test',
     exportedAt: new Date().toISOString(),
     sheets,
     savedTexts,
@@ -14261,7 +14622,8 @@ function importAllData(json) {
     
     // Import print history
     if (data.printHistory) {
-      printHistory = data.printHistory;
+      // restoredAt makes them newer than any "Clear history"
+      printHistory = data.printHistory.map(entry => ({ ...entry, restoredAt: Date.now() }));
       savePrintHistory();
     }
     
@@ -20604,7 +20966,7 @@ function resetSheet(sheetId) {
     (confirmed) => {
       if (!confirmed) return;
       
-      sh.printed = [];
+      setSheetSpots(sh, []);
       
       // Reset all text quantities to 0
       if (sh.texts) {
@@ -20709,7 +21071,7 @@ function syncSheetMarkAllAvailable(sheetId) {
   if (!sh) return;
   
   const total = getPoolSize(sh);
-  sh.printed = [];
+  setSheetSpots(sh, []);
   saveSheets();
   closeGenericModal('syncSheetModal');
   renderSheetsTab(getDataStats());
@@ -20739,7 +21101,7 @@ async function syncSheetSetUsedCount(sheetId) {
   }
   
   // Mark first N positions as used (row-by-row order)
-  sh.printed = Array.from({ length: count }, (_, i) => i);
+  setSheetSpots(sh, Array.from({ length: count }, (_, i) => i));
   saveSheets();
   closeGenericModal('syncSheetModal');
   renderSheetsTab(getDataStats());
@@ -20747,6 +21109,27 @@ async function syncSheetSetUsedCount(sheetId) {
 }
 
 // ========== SPLIT REMAINING LABELS (ported from v1.2) ==========
+
+// The physical sheets of a group that still have open spots, with their used spots numbered from 0
+function openPagesOf(sh) {
+  const lps = getLabelsPerSheet(sh.labelType);
+  const printed = new Set(sh.printed || []);
+  const pages = [];
+  for (let page = 0; page < (sh.sheetCount || 1); page++) {
+    const localPrinted = [];
+    for (let i = 0; i < lps; i++) if (printed.has(page * lps + i)) localPrinted.push(i);
+    if (localPrinted.length < lps) pages.push({ physicalSheet: page, localPrinted });
+  }
+  return pages;
+}
+
+// After the open sheets move elsewhere, every sheet left in the group is full
+function keepOnlyFullPages(sh, count) {
+  sh.sheetCount = count;
+  setSheetSpots(sh, Array.from({ length: count * getLabelsPerSheet(sh.labelType) }, (_, i) => i));
+  // Undo works by spot number, and the split just renumbered them
+  if (lastPrintJob && lastPrintJob.sheetId === sh.id) lastPrintJob = null;
+}
 
 // Show the split remaining labels dialog
 function showSplitDialog(sheetId) {
@@ -20814,7 +21197,6 @@ function executeSplit() {
   const spec = LABEL_TYPES[sh.labelType];
   const lps = spec.cols * spec.rows;
   const count = sh.sheetCount || 1;
-  const printed = new Set(sh.printed || []);
   
   const name = document.getElementById('splitName').value.trim();
   if (!name) {
@@ -20825,22 +21207,7 @@ function executeSplit() {
   const splitMode = document.querySelector('input[name="splitMode"]:checked').value;
   const textMode = document.querySelector('input[name="splitTexts"]:checked').value;
   
-  // Identify physical sheets with open positions
-  const sheetsWithOpen = [];
-  for (let p = 0; p < count; p++) {
-    const localPrinted = [];
-    let hasOpen = false;
-    for (let i = p * lps; i < (p + 1) * lps; i++) {
-      if (printed.has(i)) {
-        localPrinted.push(i % lps); // remap to local index
-      } else {
-        hasOpen = true;
-      }
-    }
-    if (hasOpen) {
-      sheetsWithOpen.push({ physicalSheet: p, localPrinted });
-    }
-  }
+  const sheetsWithOpen = openPagesOf(sh);
   
   if (sheetsWithOpen.length === 0) {
     closeSimpleModal('splitModal');
@@ -20902,10 +21269,7 @@ function executeSplit() {
     activeSheetId = newIds.length > 0 ? newIds[0] : Object.keys(sheets)[0] || null;
   } else if (fullyConsumed > 0 && fullyConsumed < count) {
     // Keep only the consumed physical sheets in the original
-    sh.sheetCount = fullyConsumed;
-    // Remove printed indices that belong to split-off sheets
-    const keepRange = fullyConsumed * lps;
-    sh.printed = sh.printed.filter(i => i < keepRange);
+    keepOnlyFullPages(sh, fullyConsumed);
   }
   
   saveSheets();
@@ -23204,12 +23568,8 @@ function loadSavedLists() {
 }
 
 function saveSavedLists() {
-  try {
-    localStorage.setItem('lk_savedLists', JSON.stringify(savedLists));
-    cloudStore.save('savedLists', savedLists);
-  } catch (e) {
-    console.error('Failed to save lists:', e);
-  }
+  saveLocal('lk_savedLists', JSON.stringify(savedLists));
+  cloudStore.save('savedLists', savedLists);
 }
 
 function getSavedList(listId) {
@@ -23258,45 +23618,22 @@ function wf1DoLinkContent() {
 // Split remaining labels into new sheet (silent version for checkbox flow)
 function wf1DoSplitRemaining() {
   const result = wf1PrintResult;
-  if (!result) return;
-  
-  const sh = sheets[result.sheetId];
+  const sh = result && sheets[result.sheetId];
   if (!sh) return;
   
-  const spec = LABEL_TYPES[wf1LabelType];
-  const lps = spec.cols * spec.rows;
+  const pages = openPagesOf(sh);
   const remaining = getRemainingCount(sh);
+  if (pages.length === 0 || remaining >= getPoolSize(sh)) return;
   
-  if (remaining <= 0 || remaining >= lps) return;
+  const lps = getLabelsPerSheet(sh.labelType);
+  const existingCount = Object.values(sheets).filter(s => s.labelType === sh.labelType).length;
+  const newSheetName = getSpec(sh.labelType).desc + ' #' + (existingCount + 1) + ' (split)';
+  const newSheetId = createSheet(newSheetName, sh.labelType, pages.length);
+  sheets[newSheetId].printed = pages.flatMap((page, n) => page.localPrinted.map(i => n * lps + i));
   
-  // Find unused positions
-  const printedSet = new Set(sh.printed || []);
-  const unusedPositions = [];
-  for (let i = 0; i < lps; i++) {
-    if (!printedSet.has(i)) unusedPositions.push(i);
-  }
-  
-  // Create new sheet with these positions pre-marked as "available"
-  // Actually, we mark the USED positions as printed, so new sheet starts fresh
-  // and original sheet gets all unused marked as printed (sheet is "done")
-  
-  // Mark all remaining positions as printed on original sheet
-  sh.printed = Array.from({ length: lps }, (_, i) => i);
-  saveSheets();
-  
-  // Create new sheet  
-  const existingCount = Object.values(sheets).filter(s => s.labelType === wf1LabelType).length;
-  const newSheetName = spec.desc + ' #' + (existingCount + 1) + ' (split)';
-  const newSheetId = createSheet(newSheetName, wf1LabelType, 1);
-  
-  // Mark positions that were already used on the original as printed on new sheet
-  // (inverse of what we want available)
-  const newSheet = sheets[newSheetId];
-  const usedOnOriginal = [];
-  for (let i = 0; i < lps; i++) {
-    if (!unusedPositions.includes(i)) usedOnOriginal.push(i);
-  }
-  newSheet.printed = usedOnOriginal;
+  // The original keeps its full sheets, or is marked as finished if it had none
+  const count = sh.sheetCount || 1;
+  keepOnlyFullPages(sh, count - pages.length || count);
   saveSheets();
   
   showToast('Split ' + remaining + ' labels into "' + newSheetName + '"', 'success');
@@ -24007,16 +24344,29 @@ function wf1GetPositionOrder(cols, rows, orientation) {
 function wf1FindNextPositions(sh, spec, qty, orientation) {
   const lps = spec.cols * spec.rows;
   const printedSet = new Set(sh.printed || []);
-  const positionOrder = wf1GetPositionOrder(spec.cols, spec.rows, orientation);
+  const positionOrder = wf1GetPositionOrder(spec.cols, spec.rows, orientation || 'next');
   
+  // A sheet entry can stand for several physical sheets (sheetCount). Spots are numbered
+  // straight through: 0..lps-1 on the first, lps..2*lps-1 on the second, and so on.
   const nextPositions = [];
-  for (const idx of positionOrder) {
-    if (!printedSet.has(idx)) {
-      nextPositions.push(idx);
-      if (nextPositions.length >= qty) break;
+  for (let page = 0; page < (sh.sheetCount || 1); page++) {
+    for (const spot of positionOrder) {
+      if (nextPositions.length >= qty) return nextPositions;
+      const idx = page * lps + spot;
+      if (!printedSet.has(idx)) nextPositions.push(idx);
     }
   }
   return nextPositions;
+}
+
+// Which physical sheet(s) of a group to load, e.g. "sheet 2 of 3". Empty for a single sheet.
+function describeSheetsToLoad(sh, positions) {
+  const total = sh.sheetCount || 1;
+  if (total < 2 || positions.length === 0) return '';
+  const lps = getLabelsPerSheet(sh.labelType);
+  const pages = [...new Set(positions.map(function(idx) { return Math.floor(idx / lps) + 1; }))].sort(function(a, b) { return a - b; });
+  if (pages.length === 1) return 'sheet ' + pages[0] + ' of ' + total;
+  return 'sheets ' + pages.slice(0, -1).join(', ') + ' and ' + pages[pages.length - 1] + ' of ' + total + ', in that order';
 }
 
 function wf1BuildMultiSheetPlan(matchingSheets, lps, totalQty, hasStock, inv) {
@@ -24047,6 +24397,64 @@ function wf1BuildMultiSheetPlan(matchingSheets, lps, totalQty, hasStock, inv) {
   return { steps: steps, totalLabels: totalQty, newSheetsNeeded: newSheetsNeeded, stockAvail: stockAvail };
 }
 
+// Make the chosen sheets hold every label in the job. Called before the preview, so what
+// the preview says is what prints. A job that is too big for the chosen sheet carries on
+// to other open sheets, then to new ones.
+function wf1SettleSheetPlan() {
+  if (!wf1SelectedSheet) return;
+  const lps = getLabelsPerSheet(wf1LabelType);
+  const needed = wf1JobType === 'batch' ? wf1BatchContent.length : wf1Quantity;
+  if (!(needed > 0)) return;
+  
+  let chosen;
+  if (wf1SelectedSheet.id === '__multi__') {
+    chosen = (wf1MultiSheetPlan && wf1MultiSheetPlan.steps) || [];
+  } else if (wf1SelectedSheet.isNew) {
+    if (needed <= lps) return;
+    chosen = [{ sheetId: null, isNew: true }];
+  } else {
+    const picked = sheets[wf1SelectedSheet.id];
+    if (!picked || needed <= getRemainingCount(picked)) return;
+    chosen = [{ sheetId: picked.id, isNew: false }];
+  }
+  
+  let steps = [];
+  let left = needed;
+  const usedIds = new Set();
+  for (const step of chosen) {
+    if (left <= 0) break;
+    const sh = step.isNew ? null : sheets[step.sheetId];
+    if (!step.isNew && (!sh || usedIds.has(sh.id))) continue;
+    if (sh) usedIds.add(sh.id);
+    const room = sh ? getRemainingCount(sh) : lps;
+    const count = Math.min(room, left);
+    if (count <= 0) continue;
+    steps.push({ sheetId: sh ? sh.id : null, sheetName: sh ? sh.name : null, count: count, isNew: !sh, remaining: room });
+    left -= count;
+  }
+  
+  const inv = inventory[wf1LabelType];
+  if (left > 0) {
+    const others = Object.values(sheets)
+      .filter(function(s) { return s.labelType === wf1LabelType && !s.retired && !usedIds.has(s.id) && getRemainingCount(s) > 0; })
+      .map(function(s) { return { id: s.id, name: s.name, remaining: getRemainingCount(s) }; });
+    steps = steps.concat(wf1BuildMultiSheetPlan(others, lps, left, !!(inv && inv.stock > 0), inv).steps);
+  }
+  
+  if (steps.length === 1) {
+    wf1MultiSheetPlan = null;
+    wf1SelectedSheet = { isNew: steps[0].isNew, id: steps[0].sheetId };
+    return;
+  }
+  wf1MultiSheetPlan = {
+    steps: steps,
+    totalLabels: needed,
+    newSheetsNeeded: steps.filter(function(s) { return s.isNew; }).length,
+    stockAvail: (inv && inv.stock > 0) ? inv.stock : 0
+  };
+  wf1SelectedSheet = { isNew: false, id: '__multi__', plan: wf1MultiSheetPlan };
+}
+
 // Build a compact mini-grid showing used/available/next-print positions for a sheet
 function wf1BuildMiniGrid(sh, spec, qty) {
   const lps = spec.cols * spec.rows;
@@ -24056,9 +24464,10 @@ function wf1BuildMiniGrid(sh, spec, qty) {
   const nextPositionsList = wf1FindNextPositions(sh, spec, qty, wf1Orientation);
   const nextPositions = new Set(nextPositionsList);
   
-  // Only show first physical page for simplicity
+  // Show one physical sheet: the one this print starts on
+  const page = nextPositionsList.length > 0 ? Math.floor(nextPositionsList[0] / lps) : 0;
   let html = '<div class="wf1-sheet-mini-grid" style="grid-template-columns: repeat(' + spec.cols + ', 1fr); max-width: ' + (spec.cols * 10) + 'px;">';
-  for (let i = 0; i < lps; i++) {
+  for (let i = page * lps; i < (page + 1) * lps; i++) {
     let cls = 'wf1-sheet-mini-cell';
     if (printedSet.has(i)) {
       cls += ' used';
@@ -24072,6 +24481,7 @@ function wf1BuildMiniGrid(sh, spec, qty) {
     '<span class="leg-avail">Available</span>' +
     '<span class="leg-used">Used</span>' +
     '<span class="leg-next">Next print</span>' +
+    (sh.sheetCount > 1 ? '<span>Sheet ' + (page + 1) + ' of ' + sh.sheetCount + '</span>' : '') +
   '</div>';
   return html;
 }
@@ -25807,7 +26217,7 @@ function wf1SelectBatchTemplate(templateId) {
     if (!t) return;
     const lines = deserializeLines(t.text);
     const tokens = extractTokens(t.text);
-    wf1BatchSelectedTemplate = { text: t.text, lines, tokens };
+    wf1BatchSelectedTemplate = { id: t.id, text: t.text, lines, tokens };
   }
   
   // Highlight selected
@@ -26114,6 +26524,7 @@ function wf1ToStep7() {
 }
 
 function wf1RenderPreview() {
+  wf1SettleSheetPlan();
   const content = document.getElementById('wf1PreviewContent');
   const spec = LABEL_TYPES[wf1LabelType];
   const lps = spec.cols * spec.rows;
@@ -26134,6 +26545,8 @@ function wf1RenderPreview() {
     }
   }
   
+  if (isMultiSheet && wf1MultiSheetPlan) sheetName = wf1MultiSheetPlan.steps.length + ' sheets';
+  
   let html = '<div class="wf1-preview-summary">' +
     'Printing <strong>' + qty + ' label' + (qty !== 1 ? 's' : '') + '</strong> on <strong>' + escapeHtml(sheetName) + '</strong> (' + wf1LabelType + ')' +
   '</div>';
@@ -26146,8 +26559,15 @@ function wf1RenderPreview() {
     // Multi-sheet job
     const plan = wf1MultiSheetPlan;
     html += '<div style="font-size:13px; color:var(--text-muted); line-height:1.5;">';
-    html += 'This job requires <strong>' + plan.steps.length + ' sheet' + (plan.steps.length > 1 ? 's' : '') + '</strong>. ';
-    html += 'You\'ll be prompted to load each sheet as needed.';
+    html += 'This job prints on <strong>' + plan.steps.length + ' sheets</strong>, all at once. Load them in this order:';
+    html += '<ol style="margin:8px 0 0; padding-left:20px; color:var(--text);">';
+    plan.steps.forEach(function(step) {
+      const stepSheet = step.isNew ? null : sheets[step.sheetId];
+      const which = stepSheet ? describeSheetsToLoad(stepSheet, wf1FindNextPositions(stepSheet, spec, step.count, wf1Orientation)) : '';
+      html += '<li>' + (stepSheet ? '"' + escapeHtml(stepSheet.name) + '"' + (which ? ' (' + which + ')' : '') : 'A new sheet') +
+        ': ' + step.count + ' label' + (step.count !== 1 ? 's' : '') + '</li>';
+    });
+    html += '</ol>';
     html += '</div>';
   } else if (isNewSheet) {
     // New sheet from stock
@@ -26171,14 +26591,17 @@ function wf1RenderPreview() {
     if (sheetHasBackLabel) {
       identifiers.push('has an ID label on the back');
     }
-    const usedCount = (sheetObj.printed || []).length;
-    const remaining = lps - usedCount;
+    const usedCount = getPrintedCount(sheetObj);
     if (usedCount > 0) {
-      identifiers.push(usedCount + ' of ' + lps + ' labels already used');
+      identifiers.push('has ' + usedCount + ' of ' + getPoolSize(sheetObj) + ' labels already used');
     }
     
     if (identifiers.length > 0) {
       html += '<div style="margin-top:4px; font-size:12px; color:var(--text-muted);">This sheet ' + identifiers.join(', ') + '.</div>';
+    }
+    const whichSheets = describeSheetsToLoad(sheetObj, wf1FindNextPositions(sheetObj, spec, qty, wf1Orientation));
+    if (whichSheets) {
+      html += '<div style="margin-top:8px;">Load <strong>' + whichSheets + '</strong> from this group.</div>';
     }
     
     html += '<div style="margin-top:8px;">Load this sheet according to your printer\'s instructions for label sheets.</div>';
@@ -26244,6 +26667,13 @@ function wf1RenderPreview() {
   } else {
     // Batch preview — show first few using canonical renderer
     html += '<div class="wf1-batch-preview-count">' + qty + ' unique labels from your list</div>';
+    const batchTemplate = wf1BatchSelectedTemplate && wf1BatchSelectedTemplate.id ? getSavedText(wf1BatchSelectedTemplate.id) : null;
+    const extras = [];
+    if (batchTemplate && batchTemplate.barcode && batchTemplate.barcode.enabled) extras.push('QR code');
+    if (batchTemplate && batchTemplate.graphics && (batchTemplate.graphics.left || batchTemplate.graphics.right)) extras.push('picture');
+    if (extras.length > 0) {
+      html += '<div style="font-size:12px; color:var(--text-muted);">Each label also gets the template\'s ' + extras.join(' and ') + '.</div>';
+    }
     html += '<div class="wf1-batch-preview-scroll">';
     const showCount = Math.min(qty, 5);
     for (let i = 0; i < showCount; i++) {
@@ -26280,7 +26710,79 @@ function wf1RenderPreview() {
 
 // ---- PRINT EXECUTION ----
 
+// Print a page of HTML through a hidden frame, once its pictures and QR codes are ready.
+function printHtmlInFrame(printHtml) {
+  const iframe = document.createElement('iframe');
+  iframe.style.cssText = 'position:fixed;top:0;left:0;width:0;height:0;border:none;visibility:hidden;';
+  document.body.appendChild(iframe);
+  const iframeDoc = iframe.contentDocument || iframe.contentWindow.document;
+  iframeDoc.open();
+  iframeDoc.write(printHtml);
+  iframeDoc.close();
+  
+  let printed = false;
+  function printNow() {
+    if (printed) return;
+    printed = true;
+    iframe.contentWindow.focus();
+    iframe.contentWindow.print();
+    setTimeout(function() { document.body.removeChild(iframe); }, 1000);
+  }
+  let waiting = Array.from(iframeDoc.querySelectorAll('img')).filter(function(img) { return !img.complete; });
+  if (waiting.length === 0) {
+    printNow();
+    return;
+  }
+  let pending = waiting.length;
+  function onReady() {
+    pending--;
+    if (pending === 0) printNow();
+  }
+  waiting.forEach(function(img) {
+    img.addEventListener('load', onReady);
+    img.addEventListener('error', onReady);
+  });
+  // Don't wait more than 3 seconds for pictures
+  setTimeout(printNow, 3000);
+}
+
+// The one label an individual job repeats, with its picture, border and QR code
+function wf1ResolveLabel() {
+  let source = null;
+  let lines = wf1ContentLines;
+  if (wf1SelectedSavedTextId) {
+    source = getSavedText(wf1SelectedSavedTextId);
+    if (source) lines = deserializeLines(source.text);
+  } else {
+    source = wf1FeSnapshot; // back from the Full Editor
+  }
+  return { lines: lines, ...labelStyleOf(source) };
+}
+
+// Everything on a label besides its text
+function labelStyleOf(source) {
+  source = source || {};
+  return {
+    graphics: source.graphics || { left: null, right: null },
+    alignV: source.alignV || 'center',
+    border: source.border || null,
+    barcode: source.barcode || null
+  };
+}
+
+// One entry per label to print, in order
+function wf1ResolveLabels() {
+  if (wf1JobType !== 'batch') {
+    return new Array(wf1Quantity).fill(wf1ResolveLabel());
+  }
+  const tplId = wf1BatchSelectedTemplate && wf1BatchSelectedTemplate.id;
+  const style = labelStyleOf(tplId ? getSavedText(tplId) : null);
+  return wf1BatchContent.map(function(lines) { return { lines: lines, ...style }; });
+}
+
 function wf1ExecutePrint() {
+  wf1SettleSheetPlan();
+
   // Check if user wants to print ID label on back first
   const printBackFirst = document.getElementById('wf1PrintBackFirst');
   if (printBackFirst && printBackFirst.checked) {
@@ -26318,7 +26820,7 @@ function wf1PrintBackLabelFirst() {
     // Fall back to regular print without back label - handle multi-sheet properly
     if (wf1SelectedSheet && wf1SelectedSheet.id === '__multi__' && wf1MultiSheetPlan) {
       // Multi-sheet job - use multi-sheet batch print
-      wf1ExecuteMultiSheetBatchPrint();
+      wf1ExecuteMultiSheetPrint();
     } else if (wf1JobType === 'batch') {
       wf1ExecuteBatchPrint();
     } else {
@@ -26449,8 +26951,7 @@ function buildCombinedPrintHtml(sh, manifest, sheetId) {
   const lps = spec.cols * spec.rows;
   const isTentCard = spec.category === 'tent';
   const isRound = spec.category === 'round';
-  const printed = new Set(sh.printed || []);
-  const remaining = lps - printed.size;
+  const remaining = getRemainingCount(sh);
   const createdDate = new Date(sh.createdAt || Date.now()).toLocaleDateString();
   
   // Build CSS (same as buildSheetPrintHtml)
@@ -26614,7 +27115,7 @@ function buildCombinedPrintHtml(sh, manifest, sheetId) {
   html += '<div class="id-label">';
   html += '<h2>' + escapeHtml(sh.name) + '</h2>';
   html += '<div class="type">' + sh.labelType + ' — ' + escapeHtml(spec.desc) + '</div>';
-  html += '<div style="font-size:13px;">' + remaining + ' of ' + lps + ' labels available</div>';
+  html += '<div style="font-size:13px;">' + remaining + ' of ' + getPoolSize(sh) + ' labels available</div>';
   html += '<div class="details">Created: ' + createdDate + '<br>Sheet count: ' + (sh.sheetCount || 1) + '</div>';
   html += '<div class="id-code">' + sheetId + '</div>';
   html += '</div>';
@@ -26642,10 +27143,8 @@ function wf1ContinuePrintAfterBack() {
 }
 
 function wf1ExecuteIndividualPrint() {
-  // Guard against multi-sheet selection (shouldn't happen, but defensive)
   if (wf1SelectedSheet && wf1SelectedSheet.id === '__multi__') {
-    console.error('wf1ExecuteIndividualPrint called with multi-sheet selection - redirecting to batch');
-    wf1ExecuteBatchPrint();
+    wf1ExecuteMultiSheetPrint();
     return;
   }
   
@@ -26675,79 +27174,11 @@ function wf1ExecuteIndividualPrint() {
   // T3: Find positions respecting orientation
   const positions = wf1FindNextPositions(sh, spec, wf1Quantity, wf1Orientation);
   
-  // Build print manifest matching the canonical printFromSheet pattern
-  // This ensures graphics, alignV, borders, and Safari compression all work
-  let graphics = { left: null, right: null };
-  let alignV = 'center';
-  let border = null;
-  let barcode = null;
-  let resolvedLines = wf1ContentLines;
-  
-  if (wf1SelectedSavedTextId) {
-    const savedText = getSavedText(wf1SelectedSavedTextId);
-    if (savedText) {
-      resolvedLines = deserializeLines(savedText.text);
-      graphics = savedText.graphics || { left: null, right: null };
-      alignV = savedText.alignV || 'center';
-      border = savedText.border || null;
-      barcode = savedText.barcode || null;
-    }
-  } else if (wf1FeSnapshot) {
-    // Use Full Editor snapshot for graphics, alignV, border, barcode when returning from Full Editor
-    graphics = wf1FeSnapshot.graphics || { left: null, right: null };
-    alignV = wf1FeSnapshot.alignV || 'center';
-    border = wf1FeSnapshot.border || null;
-    barcode = wf1FeSnapshot.barcode || null;
-  }
-  
-  const printManifest = positions.map(function(idx) {
-    return { idx: idx, lines: resolvedLines, graphics: graphics, alignV: alignV, border: border, barcode: barcode };
-  });
+  const label = wf1ResolveLabel();
+  const printManifest = positions.map(function(idx) { return { idx: idx, ...label }; });
   
   // Use the canonical buildSheetPrintHtml (same as sheets tab print button)
-  const printHtml = buildSheetPrintHtml(sh, printManifest);
-
-  // Print via iframe
-  const iframe = document.createElement('iframe');
-  iframe.style.cssText = 'position:fixed;top:0;left:0;width:0;height:0;border:none;visibility:hidden;';
-  document.body.appendChild(iframe);
-  const iframeDoc = iframe.contentDocument || iframe.contentWindow.document;
-  iframeDoc.open();
-  iframeDoc.write(printHtml);
-  iframeDoc.close();
-
-  // Wait for images to load before printing (remote URLs like Firebase Storage need time to fetch)
-  function triggerWf1Print() {
-    iframe.contentWindow.focus();
-    iframe.contentWindow.print();
-    setTimeout(function() { document.body.removeChild(iframe); }, 1000);
-  }
-  var iframeImages = iframeDoc.querySelectorAll('img');
-  var pendingImages = Array.from(iframeImages).filter(function(img) { return !img.complete; });
-  if (pendingImages.length > 0) {
-    var imgLoaded = 0;
-    var printFired = false;
-    var onImgReady = function() {
-      imgLoaded++;
-      if (imgLoaded >= pendingImages.length && !printFired) {
-        printFired = true;
-        triggerWf1Print();
-      }
-    };
-    pendingImages.forEach(function(img) {
-      img.addEventListener('load', onImgReady);
-      img.addEventListener('error', onImgReady);
-    });
-    // Fallback: don't wait more than 3 seconds for images
-    setTimeout(function() {
-      if (!printFired) {
-        printFired = true;
-        triggerWf1Print();
-      }
-    }, 3000);
-  } else {
-    triggerWf1Print();
-  }
+  printHtmlInFrame(buildSheetPrintHtml(sh, printManifest));
 
   // Store for post-print
   wf1PrintResult = { sheetId, positions, isNewSheet, totalLabels: positions.length };
@@ -26759,180 +27190,98 @@ function wf1ExecuteIndividualPrint() {
 }
 
 function wf1ExecuteBatchPrint() {
-  // Check if this is a multi-sheet plan
-  if (wf1SelectedSheet && wf1SelectedSheet.id === '__multi__' && wf1MultiSheetPlan) {
-    wf1ExecuteMultiSheetBatchPrint();
+  if (wf1SelectedSheet && wf1SelectedSheet.id === '__multi__') {
+    wf1ExecuteMultiSheetPrint();
     return;
   }
   
   const spec = LABEL_TYPES[wf1LabelType];
-  const lps = spec.cols * spec.rows;
-  const count = wf1BatchContent.length;
-  const sheetsNeeded = Math.ceil(count / lps);
+  const labels = wf1ResolveLabels();
   
-  // Create sheet for batch
+  // Create sheet for batch (wf1SettleSheetPlan made sure one sheet is enough)
   let sheetId;
   let isNewSheet = wf1SelectedSheet.isNew;
   if (isNewSheet) {
     const sheetName = 'Batch ' + new Date().toLocaleDateString();
-    sheetId = createSheet(sheetName, wf1LabelType, sheetsNeeded);
+    sheetId = createSheet(sheetName, wf1LabelType, 1);
   } else {
     sheetId = wf1SelectedSheet.id;
   }
   
   const sh = sheets[sheetId];
-  
-  // Resolve template graphics/alignV/border if a template was used
-  let graphics = { left: null, right: null };
-  let alignV = 'center';
-  let border = null;
-  if (wf1BatchSelectedTemplate) {
-    const tpl = getBuiltinTemplate(wf1BatchSelectedTemplate.id) || savedTexts.find(function(s) { return s.id === wf1BatchSelectedTemplate.id; });
-    if (tpl) {
-      graphics = tpl.graphics || { left: null, right: null };
-      alignV = tpl.alignV || 'center';
-      border = tpl.border || null;
-    }
-  }
-  
-  // Build print manifest using the canonical format (G10: same path as individual prints)
-  // T3: Use orientation-aware position order
-  const positionOrder = wf1GetPositionOrder(spec.cols, spec.rows, wf1Orientation);
-  const printed = new Set(sh.printed || []);
-  const printManifest = [];
-  let orderIdx = 0;
-  for (let i = 0; i < count; i++) {
-    // Find next available position in orientation order
-    while (orderIdx < positionOrder.length && printed.has(positionOrder[orderIdx])) orderIdx++;
-    // Handle multi-page sheets by extending into next page if needed
-    let posIdx;
-    if (orderIdx < positionOrder.length) {
-      posIdx = positionOrder[orderIdx];
-    } else {
-      // For multi-page sheets, continue into subsequent pages sequentially
-      posIdx = lps + (orderIdx - positionOrder.length);
-      while (printed.has(posIdx)) posIdx++;
-    }
-    printManifest.push({ idx: posIdx, lines: wf1BatchContent[i], graphics: graphics, alignV: alignV, border: border });
-    orderIdx++;
-  }
+  const positions = wf1FindNextPositions(sh, spec, labels.length, wf1Orientation);
+  const printManifest = positions.map(function(idx, i) { return { idx: idx, ...labels[i] }; });
   
   // Use canonical buildSheetPrintHtml — gets graphics, styles, Safari compression, borders
-  const printHtml = buildSheetPrintHtml(sh, printManifest);
+  printHtmlInFrame(buildSheetPrintHtml(sh, printManifest));
   
-  // Print via iframe
-  const iframe = document.createElement('iframe');
-  iframe.style.cssText = 'position:fixed;top:0;left:0;width:0;height:0;border:none;visibility:hidden;';
-  document.body.appendChild(iframe);
-  const iframeDoc = iframe.contentDocument || iframe.contentWindow.document;
-  iframeDoc.open();
-  iframeDoc.write(printHtml);
-  iframeDoc.close();
-  iframe.contentWindow.focus();
-  iframe.contentWindow.print();
-  setTimeout(function() { document.body.removeChild(iframe); }, 1000);
-  
-  // Build positions array for post-print
-  const positions = printManifest.map(function(item) { return item.idx; });
-  
-  wf1PrintResult = { sheetId, positions, isNewSheet, totalLabels: count, isBatch: true };
+  wf1PrintResult = { sheetId, positions, isNewSheet, totalLabels: positions.length, isBatch: true };
   
   wf1Step = 8;
   wf1RenderPostPrint();
   wf1ShowStep('wf1Step8');
 }
 
-// Multi-sheet batch print: prints across multiple existing + new sheets
-function wf1ExecuteMultiSheetBatchPrint() {
+// Prints one job across several existing + new sheets: many copies of one label, or a list
+function wf1ExecuteMultiSheetPrint() {
   const plan = wf1MultiSheetPlan;
   if (!plan || !plan.steps.length) return;
   
   const spec = LABEL_TYPES[wf1LabelType];
-  const lps = spec.cols * spec.rows;
-  
-  // Resolve template graphics/alignV/border
-  let graphics = { left: null, right: null };
-  let alignV = 'center';
-  let border = null;
-  if (wf1BatchSelectedTemplate) {
-    const tpl = getBuiltinTemplate(wf1BatchSelectedTemplate.id) || savedTexts.find(function(s) { return s.id === wf1BatchSelectedTemplate.id; });
-    if (tpl) {
-      graphics = tpl.graphics || { left: null, right: null };
-      alignV = tpl.alignV || 'center';
-      border = tpl.border || null;
-    }
-  }
+  const isBatch = wf1JobType === 'batch';
+  const labels = wf1ResolveLabels();
   
   // Build combined print HTML across all sheets
   let fullHtml = '';
-  let contentIdx = 0; // tracks position in wf1BatchContent
+  let labelIdx = 0;
   const sheetResults = []; // track what was printed on each sheet
   
-  for (let si = 0; si < plan.steps.length; si++) {
+  for (let si = 0; si < plan.steps.length && labelIdx < labels.length; si++) {
     const step = plan.steps[si];
     let sheetId;
-    let isNew = step.isNew;
     
-    if (isNew) {
-      const sheetName = 'Batch ' + new Date().toLocaleDateString() + (plan.steps.length > 1 ? ' (' + (si + 1) + ')' : '');
+    if (step.isNew) {
+      const existingCount = Object.values(sheets).filter(s => s.labelType === wf1LabelType).length;
+      const sheetName = isBatch
+        ? 'Batch ' + new Date().toLocaleDateString() + ' (' + (si + 1) + ')'
+        : spec.desc + ' #' + (existingCount + 1);
       sheetId = createSheet(sheetName, wf1LabelType, 1);
     } else {
       sheetId = step.sheetId;
     }
     
     const sh = sheets[sheetId];
-    const printed = new Set(sh.printed || []);
-    const manifest = [];
-    let posIdx = 0;
-    
-    for (let li = 0; li < step.count && contentIdx < wf1BatchContent.length; li++) {
-      while (posIdx < lps * sh.sheetCount && printed.has(posIdx)) posIdx++;
-      manifest.push({ idx: posIdx, lines: wf1BatchContent[contentIdx], graphics: graphics, alignV: alignV, border: border });
-      posIdx++;
-      contentIdx++;
-    }
-    
-    // Build this sheet's print HTML
+    const positions = wf1FindNextPositions(sh, spec, Math.min(step.count, labels.length - labelIdx), wf1Orientation);
+    const manifest = positions.map(function(idx) { return { idx: idx, ...labels[labelIdx++] }; });
     const sheetHtml = buildSheetPrintHtml(sh, manifest);
     
-    // Extract body content (strip the DOCTYPE/head/body wrapper) for combining
-    if (si === 0) {
+    if (!fullHtml) {
       fullHtml = sheetHtml; // first sheet gets the full document
     } else {
-      // Extract the print-sheet divs from subsequent sheets and append before </body>
+      // Add the next sheets' pages before </body>. The function form keeps "$" in label text as typed.
       const bodyMatch = sheetHtml.match(/<body>([\s\S]*)<\/body>/);
       if (bodyMatch) {
-        fullHtml = fullHtml.replace('</body>', bodyMatch[1] + '</body>');
+        fullHtml = fullHtml.replace('</body>', function() { return bodyMatch[1] + '</body>'; });
       }
     }
     
     sheetResults.push({
       sheetId: sheetId,
       sheetName: sh.name,
-      positions: manifest.map(function(m) { return m.idx; }),
-      isNew: isNew,
-      count: manifest.length
+      positions: positions,
+      isNew: step.isNew,
+      count: positions.length
     });
   }
   
-  // Print via iframe
-  const iframe = document.createElement('iframe');
-  iframe.style.cssText = 'position:fixed;top:0;left:0;width:0;height:0;border:none;visibility:hidden;';
-  document.body.appendChild(iframe);
-  const iframeDoc = iframe.contentDocument || iframe.contentWindow.document;
-  iframeDoc.open();
-  iframeDoc.write(fullHtml);
-  iframeDoc.close();
-  iframe.contentWindow.focus();
-  iframe.contentWindow.print();
-  setTimeout(function() { document.body.removeChild(iframe); }, 1000);
+  printHtmlInFrame(fullHtml);
   
   // Store multi-sheet result for post-print
   wf1PrintResult = {
     isMultiSheet: true,
     sheetResults: sheetResults,
-    totalLabels: wf1BatchContent.length,
-    isBatch: true
+    totalLabels: labelIdx,
+    isBatch: isBatch
   };
   
   wf1Step = 8;
@@ -27003,14 +27352,15 @@ function wf1ConfirmPrint(success) {
         addInventoryEvent(wf1LabelType, 'print', -newSheetCount, inventory[wf1LabelType].stock);
       }
       // Add to print history
+      const savedName = wf1SelectedSavedTextId ? getSavedText(wf1SelectedSavedTextId)?.name : generateContentName(wf1ContentLines, wf1LabelType);
       addPrintHistoryEntry({
-        textName: 'Batch (' + result.totalLabels + ') across ' + result.sheetResults.length + ' sheets',
+        textName: result.isBatch ? 'Batch (' + result.totalLabels + ') across ' + result.sheetResults.length + ' sheets' : (savedName || 'Custom text'),
         count: result.totalLabels,
         labelType: wf1LabelType,
         sheetId: result.sheetResults[0].sheetId,
         sheetName: result.sheetResults.map(function(sr) { return sheets[sr.sheetId] ? sheets[sr.sheetId].name : sr.sheetName; }).join(', '),
-        lines: null,
-        textId: null
+        lines: result.isBatch ? null : wf1ContentLines,
+        textId: result.isBatch ? null : (wf1SelectedSavedTextId || null)
       });
     } else {
       const sh = sheets[result.sheetId];
@@ -27218,8 +27568,7 @@ function printSheetLabel(sheetId) {
   if (!spec) return;
 
   const lps = spec.cols * spec.rows;
-  const printed = new Set(sh.printed || []);
-  const remaining = lps - printed.size;
+  const remaining = getRemainingCount(sh);
   const createdDate = new Date(sh.createdAt || Date.now()).toLocaleDateString();
 
   // Build a simple centered identification label that prints on standard letter paper
@@ -27238,7 +27587,7 @@ function printSheetLabel(sheetId) {
   html += '<div class="id-label">';
   html += '<h2>' + escapeHtml(sh.name) + '</h2>';
   html += '<div class="type">' + sh.labelType + ' — ' + escapeHtml(spec.desc) + '</div>';
-  html += '<div style="font-size:13px;">' + remaining + ' of ' + lps + ' labels available</div>';
+  html += '<div style="font-size:13px;">' + remaining + ' of ' + getPoolSize(sh) + ' labels available</div>';
   html += '<div class="details">Created: ' + createdDate + '<br>Sheet count: ' + (sh.sheetCount || 1) + '</div>';
   html += '<div class="id-code">' + sheetId + '</div>';
   html += '</div>';
@@ -28038,15 +28387,25 @@ function wf2PrintIdLabel(sheetId) {
   wf2RenderSheetCheck();
 }
 
+// Picking another sheet after "Create new" must not leave the empty new one behind
+function wf2DropUnusedNewSheet() {
+  const sh = wf2SelectedSheet && wf2SelectedSheet.isNew ? sheets[wf2SelectedSheet.id] : null;
+  if (sh && getPrintedCount(sh) === 0) deleteSheet(sh.id);
+}
+
 function wf2SelectSheet(idOrNew) {
   if (idOrNew === '__new__') {
-    // Create a new sheet from stock
+    // Create a new sheet from stock, or as many as this reprint needs and stock allows
     const spec = LABEL_TYPES[wf2LabelType];
     const typeName = spec ? spec.name : wf2LabelType;
+    wf2DropUnusedNewSheet();
+    const stock = inventory[wf2LabelType] ? inventory[wf2LabelType].stock : 1;
+    const sheetsNeeded = Math.max(1, Math.min(Math.ceil(wf2Quantity / getLabelsPerSheet(wf2LabelType)), stock));
     const sheetName = typeName + ' ' + new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-    const newId = createSheet(sheetName, wf2LabelType, 1, '');
+    const newId = createSheet(sheetName, wf2LabelType, sheetsNeeded, '');
     wf2SelectedSheet = { id: newId, isNew: true };
-  } else {
+  } else if (!wf2SelectedSheet || wf2SelectedSheet.id !== idOrNew) {
+    wf2DropUnusedNewSheet();
     wf2SelectedSheet = { id: idOrNew, isNew: false };
   }
   
@@ -28070,12 +28429,20 @@ function wf2RenderPreview() {
   const spec = LABEL_TYPES[wf2LabelType];
   const typeName = spec ? spec.name : wf2LabelType;
   const lines = wf2ContentLines;
+  const positions = spec ? wf1FindNextPositions(sh, spec, wf2Quantity, 'next') : [];
+  const whichSheets = describeSheetsToLoad(sh, positions);
   
   let html = '<div class="wf1-preview-summary">' +
-    '<div class="wf1-preview-stat"><span class="wf1-preview-stat-num">' + wf2Quantity + '</span> label' + (wf2Quantity !== 1 ? 's' : '') + '</div>' +
-    '<div class="wf1-preview-stat">on <strong>"' + escapeHtml(sh.name) + '"</strong></div>' +
+    '<div class="wf1-preview-stat"><span class="wf1-preview-stat-num">' + positions.length + '</span> label' + (positions.length !== 1 ? 's' : '') + '</div>' +
+    '<div class="wf1-preview-stat">on <strong>"' + escapeHtml(sh.name) + '"</strong>' + (whichSheets ? ' (load ' + whichSheets + ')' : '') + '</div>' +
     '<div class="wf1-preview-stat">' + typeName + '</div>' +
   '</div>';
+  if (positions.length < wf2Quantity) {
+    html += '<div class="wf2-sheet-status warn">' +
+      '<div class="wf2-sheet-status-icon">⚠️</div>' +
+      '<div class="wf2-sheet-status-text">Only ' + positions.length + ' of ' + wf2Quantity + ' labels fit here. Print the other ' + (wf2Quantity - positions.length) + ' on another sheet.</div>' +
+    '</div>';
+  }
   
   // Get full label config from saved content if available
   let graphics = null;
@@ -28122,57 +28489,19 @@ function wf2ExecutePrint() {
   const spec = LABEL_TYPES[wf2LabelType];
   if (!spec) { showToast('Unknown label type', 'error'); return; }
   
-  const lines = wf2ContentLines;
-  const qty = wf2Quantity;
-  const lps = spec.cols * spec.rows;
-  
-  // Find available positions
-  const printed = new Set(sh.printed || []);
-  const positions = [];
-  for (let i = 0; i < lps && positions.length < qty; i++) {
-    if (!printed.has(i)) positions.push(i);
-  }
-  
+  const positions = wf1FindNextPositions(sh, spec, wf2Quantity, 'next');
   if (positions.length === 0) {
     showToast('No available positions on this sheet', 'error');
     return;
   }
   
-  // Resolve full content from saved text if available (for graphics, borders, alignV)
-  let graphics = { left: null, right: null };
-  let alignV = 'center';
-  let border = null;
-  let resolvedLines = lines;
-  
-  if (wf2SelectedItem && wf2SelectedItem.textId) {
-    const savedText = getSavedText(wf2SelectedItem.textId);
-    if (savedText) {
-      resolvedLines = deserializeLines(savedText.text);
-      graphics = savedText.graphics || { left: null, right: null };
-      alignV = savedText.alignV || 'center';
-      border = savedText.border || null;
-    }
-  }
-  
-  // Build manifest matching printFromSheet pattern
-  const printManifest = positions.map(function(idx) {
-    return { idx: idx, lines: resolvedLines, graphics: graphics, alignV: alignV, border: border };
-  });
+  // Use the saved label if there is one, for its picture, border and QR code
+  const savedText = wf2SelectedItem && wf2SelectedItem.textId ? getSavedText(wf2SelectedItem.textId) : null;
+  const label = { lines: savedText ? deserializeLines(savedText.text) : wf2ContentLines, ...labelStyleOf(savedText) };
+  const printManifest = positions.map(function(idx) { return { idx: idx, ...label }; });
   
   // Use the canonical buildSheetPrintHtml (same as sheets tab print button)
-  const printHtml = buildSheetPrintHtml(sh, printManifest);
-  
-  // Print via iframe
-  const iframe = document.createElement('iframe');
-  iframe.style.cssText = 'position:fixed;top:0;left:0;width:0;height:0;border:none;visibility:hidden;';
-  document.body.appendChild(iframe);
-  const iframeDoc = iframe.contentDocument || iframe.contentWindow.document;
-  iframeDoc.open();
-  iframeDoc.write(printHtml);
-  iframeDoc.close();
-  iframe.contentWindow.focus();
-  iframe.contentWindow.print();
-  setTimeout(function() { document.body.removeChild(iframe); }, 1000);
+  printHtmlInFrame(buildSheetPrintHtml(sh, printManifest));
   
   // Store result for post-print
   wf2PrintResult = {
@@ -28225,9 +28554,10 @@ function wf2ConfirmPrint(success) {
   if (success) {
     // Decrement inventory on new sheet
     if (result.isNewSheet && inventory[wf2LabelType] && inventory[wf2LabelType].stock > 0) {
-      inventory[wf2LabelType].stock--;
+      const sheetsUsed = Math.min(sh ? sh.sheetCount || 1 : 1, inventory[wf2LabelType].stock);
+      inventory[wf2LabelType].stock -= sheetsUsed;
       saveInventory();
-      addInventoryEvent(wf2LabelType, 'print', -1, inventory[wf2LabelType].stock);
+      addInventoryEvent(wf2LabelType, 'print', -sheetsUsed, inventory[wf2LabelType].stock);
     }
     
     // Mark positions as printed
@@ -28829,7 +29159,7 @@ async function printJobAll() {
     if (!sh) return;
     const manifest = pg.labels.map(function(lbl) {
       const localIdx = lbl.rowIdx - sh.jobRowStart;
-      return { idx: localIdx, lines: lbl.data.lines, graphics: graphics, alignV: alignV, border: border };
+      return { idx: localIdx, lines: lbl.data.lines, graphics: graphics, alignV: alignV, border: border, barcode: tpl.barcode || null };
     });
     // buildSheetPrintHtml returns a full document — extract just the body content
     const sheetHtml = buildSheetPrintHtml(sh, manifest);
@@ -28846,7 +29176,7 @@ async function printJobAll() {
       if (!sh) return;
       const manifest = pg.labels.map(function(lbl) {
         const localIdx = lbl.rowIdx - sh.jobRowStart;
-        return { idx: localIdx, lines: lbl.data.lines, graphics: graphics, alignV: alignV, border: border };
+        return { idx: localIdx, lines: lbl.data.lines, graphics: graphics, alignV: alignV, border: border, barcode: tpl.barcode || null };
       });
       const sheetHtml = buildSheetPrintHtml(sh, manifest);
       // Extract body content from the full HTML document
@@ -28862,18 +29192,7 @@ async function printJobAll() {
     fullHtml = '<!DOCTYPE html><html><head>' + headContent + '</head><body>' + allPagesBody + '</body></html>';
   }
 
-  // Create and print iframe using canonical HTML
-  const iframe = document.createElement('iframe');
-  iframe.style.cssText = 'position:fixed;top:0;left:0;width:0;height:0;border:none;visibility:hidden;';
-  document.body.appendChild(iframe);
-
-  const iframeDoc = iframe.contentDocument || iframe.contentWindow.document;
-  iframeDoc.open();
-  iframeDoc.write(fullHtml);
-  iframeDoc.close();
-
-  iframe.contentWindow.focus();
-  iframe.contentWindow.print();
+  printHtmlInFrame(fullHtml);
 
   // Ask user if print was successful
   setTimeout(async () => {
@@ -28923,8 +29242,6 @@ async function printJobAll() {
         showToast('Printed ' + totalLabels + ' labels', 'success');
       }
     }
-
-    document.body.removeChild(iframe);
   }, 500);
 }
 
@@ -29092,6 +29409,8 @@ function confirmClearHistory() {
   showConfirm('Clear all print history? This cannot be undone.', 'Clear History', 'Clear', true, (confirmed) => {
     if (confirmed) {
       printHistory = [];
+      deletedItems.printHistoryClearedAt = Date.now();
+      saveDeletedItems();
       savePrintHistory();
       showToast('History cleared', 'success');
       renderCurrentTab();
@@ -29475,22 +29794,6 @@ function safeExecute(fn, errorMessage) {
   }
 }
 
-// Wrap localStorage operations with error handling
-function safeSave(key, data) {
-  try {
-    localStorage.setItem(key, JSON.stringify(data));
-    return true;
-  } catch (e) {
-    console.error('Failed to save data:', e);
-    if (e.name === 'QuotaExceededError') {
-      showToast('Storage is full. Some data may not be saved.', 'error', 5000);
-    } else {
-      showToast('Failed to save data', 'error');
-    }
-    return false;
-  }
-}
-
 function safeLoad(key, defaultValue) {
   try {
     const data = localStorage.getItem(key);
@@ -29507,7 +29810,7 @@ function safeLoad(key, defaultValue) {
 
 function exportAllData() {
   const data = {
-    version: '3.29.0-test',
+    version: '3.30.0-test',
     exportedAt: new Date().toISOString(),
     settings: settings,
     sheets: sheets,
@@ -29607,7 +29910,7 @@ function performImport(data) {
       const existingIds = new Set(printHistory.map(p => p.id));
       for (const entry of data.printHistory) {
         if (!existingIds.has(entry.id)) {
-          printHistory.push(entry);
+          printHistory.push({ ...entry, restoredAt: Date.now() }); // newer than any "Clear history"
         }
       }
       // Sort by timestamp descending
@@ -29667,6 +29970,10 @@ function clearAllData() {
         localStorage.removeItem(JOB_HISTORY_KEY);
         localStorage.removeItem(FIRST_RUN_KEY);
         localStorage.removeItem(LEARNING_KEY);  // Phase 4
+        localStorage.removeItem(DELETED_ITEMS_KEY);
+        unsavedLocal.clear();
+        unsavedCloud.clear();
+        updateSaveWarning();
         
         // Reset state
         sheets = {};
@@ -29676,6 +29983,12 @@ function clearAllData() {
         inventoryHistory = [];
         printHistory = [];
         customTokens = [];
+        window.savedLists = [];
+        localStorage.removeItem('lk_savedLists');
+        activeJob = null;
+        jobHistory = [];
+        deletedItems = mergeDeletedItems({}, {});
+        ['sheets', 'texts', 'inventory'].forEach(rememberSaved);
         if (typeof clearLearningData === 'function') clearLearningData();  // Phase 4
 
         // Clear cloud data too
@@ -29747,6 +30060,7 @@ document.querySelectorAll('.modal-overlay').forEach(overlay => {
 function init() {
   // Load all data
   loadSettings();
+  loadDeletedItems();
   loadSheets();
   loadSavedTexts();
   loadInventory();
@@ -29788,7 +30102,7 @@ function init() {
   
   // Log stats for debugging
   const stats = getDataStats();
-  console.log('LabelKeeper v3.29.0-test initialized', stats);
+  console.log('LabelKeeper v3.30.0-test initialized', stats);
 }
 
 // ========== PRINT CARD AUTH HELPERS (must be global — called from onAuthStateChanged) ==========
