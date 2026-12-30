@@ -21723,7 +21723,7 @@ function getQRDataURL(item, spec) {
   }
 }
 
-// A label's border, drawn on top so it never moves the text. All sizes are in inches.
+// A label's border, as its own box under the label: it never moves the text or crosses a QR code. All sizes are in inches.
 // It sits slightly inside the edge, so a small shift in the printer doesn't push it onto the next label.
 function printBorderHtml(border, top, left, width, height, isRound) {
   const sides = ['top', 'right', 'bottom', 'left'].filter(function(side) { return border && border[side]; });
@@ -21840,6 +21840,8 @@ function buildSheetPrintHtml(sh, manifest) {
       const bc = item.barcode;
       const hasQR = bc && bc.enabled && bc.type === 'qr';
       
+      if (!isTentCard) html += printBorderHtml(item.border, top, left, spec.labelW, labelH, isRound);
+      
       if (isTentCard) {
         // Tent card rendering (no QR support for now)
         html += '<div class="print-label tent-card" style="top:' + top + 'in;left:' + left + 'in;width:' + spec.labelW + 'in;height:' + labelH + 'in;">';
@@ -21937,7 +21939,6 @@ function buildSheetPrintHtml(sh, manifest) {
         // Standard label (same as v1.2)
         html += '<div class="print-label" style="top:' + top + 'in;left:' + left + 'in;width:' + spec.labelW + 'in;height:' + labelH + 'in;padding:0.08in 0.12in;justify-content:' + getFlexAlign(item.alignV) + ';">' + linesHtml + '</div>';
       }
-      if (!isTentCard) html += printBorderHtml(item.border, top, left, spec.labelW, labelH, isRound);
     });
     
     // Close print-sheet
@@ -23572,6 +23573,7 @@ function wf1DoLinkContent() {
       alignV: 'center',
       type: 'text',
       graphics: null,
+      border: labelStyleOf(wf1LookSource()).border,
       createdAt: Date.now()
     };
     savedTexts.push(newText);
@@ -26554,8 +26556,9 @@ function wf1RenderPreview() {
     const extras = [];
     if (batchTemplate && batchTemplate.barcode && batchTemplate.barcode.enabled) extras.push('QR code');
     if (batchTemplate && batchTemplate.graphics && (batchTemplate.graphics.left || batchTemplate.graphics.right)) extras.push('picture');
+    if (batchTemplate && printBorderHtml(batchTemplate.border, 0, 0, 1, 1)) extras.push('border');
     if (extras.length > 0) {
-      html += '<div style="font-size:12px; color:var(--text-muted);">Each label also gets the template\'s ' + extras.join(' and ') + '.</div>';
+      html += '<div style="font-size:12px; color:var(--text-muted);">Each label also gets the template\'s ' + extras.join(', ').replace(/, ([^,]*)$/, ' and $1') + '.</div>';
     }
     html += '<div class="wf1-batch-preview-scroll">';
     const showCount = Math.min(qty, 5);
@@ -26637,6 +26640,11 @@ function wf1ResolveLabel() {
 // Where the label's look comes from: a style or the full editor first, then the saved label it started from
 function wf1LookSource() {
   return wf1FeSnapshot || (wf1SelectedSavedTextId && getSavedText(wf1SelectedSavedTextId)) || null;
+}
+
+// For print history: the border of a style or the full editor, which saved content doesn't have
+function wf1HistoryBorder(result) {
+  return wf1FeSnapshot && !result.isBatch ? { border: wf1FeSnapshot.border || null } : {};
 }
 
 // Everything on a label besides its text
@@ -26878,6 +26886,7 @@ function buildCombinedPrintHtml(sh, manifest, sheetId) {
     const flexAlign = alignV === 'top' ? 'flex-start' : alignV === 'bottom' ? 'flex-end' : alignV === 'spread' ? 'space-between' : 'center';
     const linesHtml = item.lines.map(l => renderPrintLineHtml(l)).join('');
     const borderHtml = printBorderHtml(item.border, top, left, spec.labelW, spec.labelH, isRound);
+    if (!isTentCard) html += borderHtml;
 
     if (isTentCard) {
       // Tent card: same on both halves (matches buildSheetPrintHtml)
@@ -26955,7 +26964,6 @@ function buildCombinedPrintHtml(sh, manifest, sheetId) {
 
       html += '</div>';
     }
-    if (!isTentCard) html += borderHtml;
   });
   
   html += '</div>';
@@ -27210,7 +27218,8 @@ function wf1ConfirmPrint(success) {
         sheetId: result.sheetResults[0].sheetId,
         sheetName: result.sheetResults.map(function(sr) { return sheets[sr.sheetId] ? sheets[sr.sheetId].name : sr.sheetName; }).join(', '),
         lines: result.isBatch ? null : wf1ContentLines,
-        textId: result.isBatch ? null : (wf1SelectedSavedTextId || null)
+        textId: result.isBatch ? null : (wf1SelectedSavedTextId || null),
+        ...wf1HistoryBorder(result)
       });
     } else {
       const sh = sheets[result.sheetId];
@@ -27239,7 +27248,8 @@ function wf1ConfirmPrint(success) {
         sheetId: result.sheetId,
         sheetName: sh ? sh.name : 'Unknown',
         lines: result.isBatch ? null : wf1ContentLines,
-        textId: wf1SelectedSavedTextId || null
+        textId: wf1SelectedSavedTextId || null,
+        ...wf1HistoryBorder(result)
       });
     }
     
@@ -27390,6 +27400,7 @@ function wf1LinkContent() {
       alignV: 'center',
       type: 'text',
       graphics: null,
+      border: labelStyleOf(wf1LookSource()).border,
       createdAt: Date.now()
     };
     savedTexts.push(newText);
@@ -27910,6 +27921,7 @@ function wf2SelectItem(id, type) {
         sheetId: entry.sheetId || null,
         labelType: entry.labelType || '5160',
         lines: lines,
+        ...('border' in entry ? { border: entry.border } : {}),
         lastQty: entry.count || 1,
         textName: entry.textName || 'Labels'
       };
@@ -28309,6 +28321,7 @@ function wf2RenderPreview() {
       alignV = savedText.alignV || 'center';
     }
   }
+  if (wf2SelectedItem && 'border' in wf2SelectedItem) border = wf2SelectedItem.border;
   
   // Use unified label preview with full chrome (graphics, border, barcode, alignV)
   if (lines && lines.length > 0) {
@@ -28347,7 +28360,8 @@ function wf2ExecutePrint() {
   
   // Use the saved label if there is one, for its picture, border and QR code
   const savedText = wf2SelectedItem && wf2SelectedItem.textId ? getSavedText(wf2SelectedItem.textId) : null;
-  const label = { lines: savedText ? deserializeLines(savedText.text) : wf2ContentLines, ...labelStyleOf(savedText) };
+  const label = { lines: wf2ContentLines, ...labelStyleOf(savedText) }; // the same text the preview shows
+  if (wf2SelectedItem && 'border' in wf2SelectedItem) label.border = wf2SelectedItem.border;
   const printManifest = positions.map(function(idx) { return { idx: idx, ...label }; });
   
   // Use the canonical buildSheetPrintHtml (same as sheets tab print button)
@@ -28422,7 +28436,8 @@ function wf2ConfirmPrint(success) {
       sheetId: result.sheetId,
       sheetName: sh ? sh.name : 'Unknown',
       lines: wf2ContentLines,
-      textId: wf2SelectedItem ? wf2SelectedItem.textId : null
+      textId: wf2SelectedItem ? wf2SelectedItem.textId : null,
+      ...(wf2SelectedItem && 'border' in wf2SelectedItem ? { border: wf2SelectedItem.border } : {})
     });
     
     wf2ShowPostPrintOptions();
