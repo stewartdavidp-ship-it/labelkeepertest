@@ -7,7 +7,7 @@
 <meta http-equiv="Pragma" content="no-cache">
 <meta http-equiv="Expires" content="0">
 <meta name="gs-app-id" content="labelkeeper">
-<meta name="version" content="3.30.0-test">
+<meta name="version" content="3.31.0-test">
 
 <!-- App Meta Tags -->
 <meta name="description" content="Print labels without wasting a single position. Track which spots on your label sheets have been used.">
@@ -7429,7 +7429,7 @@ body.dark-mode .wf1-narrowed-option.suggested::after {
   <header class="app-header">
     <div class="app-title">
       🏷️ LabelKeeper
-      <span class="version">v3.30.0-test</span>
+      <span class="version">v3.31.0-test</span>
     </div>
     <div class="header-actions">
       <div id="lkAuthUI"></div>
@@ -8483,6 +8483,8 @@ Examples:
         </div>
         <div class="wf1-qty-hint" id="wf1QtyHint" style="display:none;"></div>
       </div>
+      <!-- Mailing list upload and plan, shown in place of the choices above -->
+      <div id="wf1Step3List" style="display:none;"></div>
       
       <div class="wizard-actions" id="wf1Step3Actions" style="display:none;">
         <button class="wizard-btn wizard-btn-secondary" onclick="wf1Back()">Back</button>
@@ -8950,7 +8952,7 @@ Examples:
     <div class="welcome-header">
       <div class="welcome-icon">🏷️</div>
       <div class="welcome-title">Welcome to LabelKeeper</div>
-      <div class="welcome-version">v3.30.0-test</div>
+      <div class="welcome-version">v3.31.0-test</div>
     </div>
     <div class="welcome-body">
       <div class="welcome-tagline">
@@ -14547,7 +14549,7 @@ function cloneSavedText(id, newName) {
 
 function exportAllDataJSON() {
   const data = {
-    version: '3.30.0-test',
+    version: '3.31.0-test',
     exportedAt: new Date().toISOString(),
     sheets,
     savedTexts,
@@ -16238,31 +16240,17 @@ function applyAIPreviewToWizard() {
     return;
   }
   
-  // If multiple labels, create each as separate content
+  // Several labels: save each one as content
   if (aiPreviewState.labels.length > 1) {
-    // Save each label as content
-    aiPreviewState.labels.forEach((label, i) => {
-      const lines = label.lines || [];
-      const parsedLines = lines.map(parseLabelLine);
-      
-      // Create content item
-      const id = 'text_' + Date.now() + '_' + i;
-      const textContent = parsedLines.map(l => l.text).join('\n');
-      
-      // Save to storage (simplified - just text for now)
-      const savedTexts = loadSavedTexts();
-      savedTexts[id] = {
-        text: textContent,
-        lines: parsedLines,
-        isTemplate: false,
-        createdAt: Date.now()
-      };
-      saveSavedTexts(savedTexts);
-    });
-    
-    showToast(`${aiPreviewState.labels.length} labels saved to Content!`, 'success');
-    showTab('content');
-    renderContentTab();
+    let saved = 0;
+    for (const label of aiPreviewState.labels) {
+      const lines = (label.lines || []).slice(0, 4).map(parseLabelLine).filter(l => l.text.trim());
+      if (lines.length === 0) continue;
+      createSavedText(generateContentName(lines, aiPreviewState.suggestedType), lines);
+      saved++;
+    }
+    showToast(`${saved} labels saved to Content!`, 'success');
+    switchTab('saved');
     return;
   }
   
@@ -17464,7 +17452,7 @@ function openFullEditor(textId, isTemplate = false, isStyleTemplate = false) {
   } else {
     fePreviewLabelType = settings.lastLabelType || '5160';
   }
-  document.getElementById('fePreviewType').value = fePreviewLabelType;
+  setFePreviewType(fePreviewLabelType);
   
   // Populate style template dropdown
   populateStyleTemplateDropdown();
@@ -17752,6 +17740,7 @@ async function closeFullEditor() {
   document.getElementById('fullEditorOverlay').classList.remove('visible');
   feEditingId = null;
   feOpenedFromWizard = false;
+  wf1_fullEditorActive = false;
   feDirty = false;
   feOriginalState = null;
   closeFeStylePopovers();
@@ -17761,6 +17750,7 @@ async function closeFullEditor() {
   
   // Refresh current tab to ensure data is current (especially for sheet print)
   renderCurrentTab();
+  if (wf1TemplateEdit) wf1FinishTemplateEdit();
 }
 
 // Close full editor and return to wizard with content
@@ -18178,7 +18168,7 @@ function clearEditorLines() {
     showToast('All lines cleared', 'info');
   }
   
-  updateFePreview();
+  updateFullEditorPreview();
   checkEditorDirty();
 }
 
@@ -18463,12 +18453,8 @@ let ocrLmSelectedSource = -1;
 let ocrLmTargetContext = 'fe'; // 'fe' (Full Editor) or 'wf1' (WF1 editor)
 
 function ocrLmDetectContext() {
-  // Determine which editor is active
-  const wf1Wizard = document.getElementById('wf1Wizard');
-  if (wf1Wizard && (wf1Wizard.classList.contains('active') || wf1Wizard.style.display !== 'none')) {
-    return 'wf1';
-  }
-  return 'fe';
+  // The full editor sits on top of the wizard when both are open
+  return document.getElementById('fullEditorOverlay').classList.contains('visible') ? 'fe' : 'wf1';
 }
 
 function ocrLmShow(rows) {
@@ -18634,7 +18620,7 @@ function ocrLmApplyDirect(rows) {
       const input = document.getElementById('feLine' + (i + 1));
       if (input) input.value = i < rows.length ? rows[i] : '';
     }
-    updateFePreview();
+    updateFullEditorPreview();
     checkEditorDirty();
     showToast('Imported ' + Math.min(rows.length, 4) + ' line' + (rows.length !== 1 ? 's' : '') + ' from scan', 'success');
   }
@@ -18662,7 +18648,7 @@ function ocrLmApplyMapped() {
       const input = document.getElementById('feLine' + (i + 1));
       if (input) input.value = lines[i];
     }
-    updateFePreview();
+    updateFullEditorPreview();
     checkEditorDirty();
   }
   
@@ -18956,6 +18942,15 @@ function updateFeBorderColor(color) {
 }
 
 // ========== PREVIEW TYPE SELECTOR ==========
+
+function setFePreviewType(labelType) {
+  const select = document.getElementById('fePreviewType');
+  if (![...select.options].some(o => o.value === labelType)) {
+    select.add(new Option(labelType + ' (' + LABEL_TYPES[labelType].sizeDisplay + ')', labelType));
+  }
+  select.value = labelType;
+  changeFePreviewType(labelType);
+}
 
 function changeFePreviewType(labelType) {
   fePreviewLabelType = labelType;
@@ -19436,6 +19431,8 @@ function saveFromFullEditor() {
       }
       
       text.text = serialized;
+      if (text.type === 'template') text.tokens = extractTokens(serialized);
+      if (wf1TemplateEdit) wf1TemplateEdit.saved = true;
       text.alignV = feAlignV;
       text.graphics = feGraphics.left || feGraphics.right ? { ...feGraphics } : null;
       text.border = hasBorder ? { ...feBorder } : null;
@@ -19579,40 +19576,8 @@ function openFullEditorFromWizard() {
     feOpenedFromWizard = true;
     openFullEditor(null, false);
     
-    // Transfer from WF1 inputs
-    for (let i = 1; i <= 4; i++) {
-      const wf1Input = document.getElementById('wf1Line' + i);
-      const feInput = document.getElementById('feLine' + i);
-      if (wf1Input && feInput && wf1Input.value) {
-        feInput.value = wf1Input.value;
-        feLines[i - 1].text = wf1Input.value;
-        feLines[i - 1].align = wf1LineAligns[i - 1] || 'left';
-        feLines[i - 1].fontSize = wf1LineSizes[i - 1] || 11;
-      }
-    }
-
-    // Transfer saved content properties (alignV, graphics, border, barcode) to Full Editor
-    if (wf1SelectedSavedTextId) {
-      const savedText = getSavedText(wf1SelectedSavedTextId);
-      if (savedText) {
-        feAlignV = savedText.alignV || 'center';
-        document.querySelectorAll('.fe-valign-btn').forEach(btn => {
-          btn.classList.toggle('active', btn.dataset.valign === feAlignV);
-        });
-        if (savedText.graphics) {
-          feGraphics = { ...savedText.graphics };
-          renderFeGraphics();
-        }
-        if (savedText.border) {
-          feBorder = { ...savedText.border };
-          renderFeBorder();
-        }
-        if (savedText.barcode) {
-          feCurrentBarcode = { ...savedText.barcode };
-          renderFeBarcode();
-        }
-      }
-    }
+    // Bring over the text and everything else on the label
+    loadTextIntoFullEditor({ text: serializeLines(wf1GetEditorLines()), ...labelStyleOf(wf1LookSource()) });
 
     updateFullEditorPreview();
     showToast('Switched to full editor. Use "Back to Wizard" when done.', 'info');
@@ -21358,9 +21323,6 @@ function showQuickImportModal(rows) {
     lines.push({ text: rows[i], align: 'left', fontSize: 11 });
   }
   
-  // Create temporary text for preview
-  const previewHtml = renderMiniPreview(lines, false, null);
-  
   showConfirm(
     'Import ' + maxLines + ' line' + (maxLines !== 1 ? 's' : '') + ' from clipboard?\n\nPreview:\n' + rows.slice(0, maxLines).join('\n'),
     '📋 Import from Clipboard',
@@ -21379,7 +21341,7 @@ function showQuickImportModal(rows) {
           createdAt: Date.now()
         };
         savedTexts.push(newText);
-        saveTexts();
+        saveSavedTexts();
         showToast('Created "' + newText.name + '" from clipboard', 'success');
         renderSavedTab(getDataStats());
       }
@@ -21645,7 +21607,7 @@ function executeImport() {
     savedTexts.push(newText);
     newIds.push(newText.id);
   });
-  saveTexts();
+  saveSavedTexts();
   
   // Assign to sheet if selected
   if (sheetId && sheets[sheetId]) {
@@ -22888,9 +22850,7 @@ function wf1EditSkippedElement(element, targetStep) {
       wf1RenderTypeGrid();
       break;
     case 3:
-      wf1JobType = null;
-      document.getElementById('wf1QtyRow').style.display = 'none';
-      document.getElementById('wf1Step3Actions').style.display = 'none';
+      wf1ResetStep3();
       break;
     case 5:
       wf1RenderSheetPicker();
@@ -23538,7 +23498,7 @@ function wf1DoSaveList() {
   
   // Store in savedLists
   if (!window.savedLists) window.savedLists = [];
-  savedLists.push(savedList);
+  window.savedLists.push(savedList);
   saveSavedLists();
   
   // Update the most recent print history entry to reference this list
@@ -23568,13 +23528,13 @@ function loadSavedLists() {
 }
 
 function saveSavedLists() {
-  saveLocal('lk_savedLists', JSON.stringify(savedLists));
-  cloudStore.save('savedLists', savedLists);
+  saveLocal('lk_savedLists', JSON.stringify(window.savedLists));
+  cloudStore.save('savedLists', window.savedLists);
 }
 
 function getSavedList(listId) {
-  if (!savedLists) loadSavedLists();
-  return savedLists.find(l => l.id === listId);
+  if (!window.savedLists) loadSavedLists();
+  return window.savedLists.find(l => l.id === listId);
 }
 
 // Link content to sheet (silent version for checkbox flow)
@@ -23987,20 +23947,38 @@ function wf1SkipInventory() {
   wf1ToStep3();
 }
 
-function wf1ToStep3() {
-  wf1Step = 3;
-  wf1JobType = null; // Reset in case coming back
-  
-  // Reset quantity display
+function wf1ResetList() {
+  wf1BatchCsvData = [];
+  wf1BatchCsvColumns = [];
+  wf1BatchContent = [];
+  wf1BatchSelectedTemplate = null;
+  wf1BatchColumnMap = {};
+  wf1BatchSubStep = 'upload';
+}
+
+// Show step 3's choices with nothing picked yet
+function wf1ResetStep3() {
+  if (wf1JobType === 'batch') wf1Quantity = 1; // it was the length of the list
+  wf1JobType = null;
+  wf1ResetList();
+  wf1MultiSheetPlan = null;
+  if (wf1SelectedSheet && wf1SelectedSheet.id === '__multi__') wf1SelectedSheet = null;
+  document.getElementById('wf1Step3Question').textContent = 'What kind of print job?';
+  document.getElementById('wf1Step3Content').style.display = '';
+  document.getElementById('wf1Step3List').style.display = 'none';
+  document.getElementById('wf1Step3List').innerHTML = '';
   document.getElementById('wf1QtyRow').style.display = 'none';
   document.getElementById('wf1QtyHint').style.display = 'none';
   document.getElementById('wf1Step3Actions').style.display = 'none';
-  
-  // Reset visual selection on content choices
   document.querySelectorAll('.wf1-content-choice').forEach(c => {
     c.style.borderColor = '';
     c.style.background = '';
   });
+}
+
+function wf1ToStep3() {
+  wf1Step = 3;
+  wf1ResetStep3();
   
   // Phase 3B: Check if we can auto-skip this step
   const skipInfo = wf1CheckAutoSkip(3);
@@ -24064,16 +24042,12 @@ function wf1SetJobTypeAndAdvance(type) {
 
 // Step 3B: CSV Upload for batch (happens before feasibility so we know the qty)
 function wf1ToStep3B() {
-  // Reset batch state
-  wf1BatchCsvData = [];
-  wf1BatchCsvColumns = [];
-  wf1BatchContent = [];
-  wf1BatchSelectedTemplate = null;
-  wf1BatchColumnMap = {};
-  wf1BatchSubStep = 'upload';
+  wf1ResetList();
   
-  // Render CSV upload in Step 3's area (reuse the step visually)
-  const contentArea = document.getElementById('wf1Step3Content');
+  // Show the upload in place of step 3's choices
+  document.getElementById('wf1Step3Content').style.display = 'none';
+  const contentArea = document.getElementById('wf1Step3List');
+  contentArea.style.display = '';
   const question = document.getElementById('wf1Step3Question');
   
   question.textContent = 'Import your list';
@@ -24116,11 +24090,6 @@ function wf1ToStep3B() {
       wf1HandleBatchFile(e.dataTransfer.files[0]);
     }
   });
-  
-  // Hide qty row and update actions
-  document.getElementById('wf1QtyRow').style.display = 'none';
-  document.getElementById('wf1QtyHint').style.display = 'none';
-  document.getElementById('wf1Step3Actions').style.display = 'none';
 }
 
 function wf1ShowPasteArea() {
@@ -24170,9 +24139,10 @@ function wf1RenderFeasibility() {
   const spec = LABEL_TYPES[wf1LabelType];
   const lps = spec.cols * spec.rows;
   
-  // T6: For batch jobs, if content isn't loaded yet, show a different message
-  // BatchContent is populated at Step 6 (after this step), so we can't do a real check yet
-  if (wf1JobType === 'batch' && wf1BatchContent.length === 0) {
+  const qty = wf1JobType === 'batch' ? (wf1BatchContent.length || wf1BatchCsvData.length) : wf1Quantity;
+  
+  // A list can also be loaded at step 6. Until it is, there is nothing to check.
+  if (qty === 0) {
     // Gather inventory info for display
     const matchingSheets = Object.values(sheets).filter(s => s.labelType === wf1LabelType && !s.retired);
     let spotsOnSheets = 0;
@@ -24201,8 +24171,6 @@ function wf1RenderFeasibility() {
     content.innerHTML = html;
     return;
   }
-  
-  const qty = wf1JobType === 'batch' ? wf1BatchContent.length : wf1Quantity;
   
   // Gather available spots across existing sheets + inventory
   const matchingSheets = Object.values(sheets).filter(s => s.labelType === wf1LabelType && !s.retired);
@@ -25520,6 +25488,11 @@ function wf1LoadSaved(textId) {
   if (!t) return;
   wf1ContentLines = deserializeLines(t.text);
   wf1SelectedSavedTextId = textId;
+  // This label's own look replaces any style or full-editor look from before
+  wf1FeSnapshot = null;
+  wf1StyleTemplateId = null;
+  const styleSelect = document.getElementById('wf1StyleSelect');
+  if (styleSelect) styleSelect.value = '';
   wf1PopulateEditorFromLines(wf1ContentLines);
   // Close the confirm dialog if open
   const modal = document.getElementById('confirmModal');
@@ -25584,7 +25557,7 @@ function wf1HandleBatchFile(fileOrInput) {
 }
 
 function wf1HandleBatchPaste() {
-  const textarea = document.getElementById('wf1BatchPasteArea');
+  const textarea = document.querySelector('#wf1ContentArea textarea');
   if (!textarea) return;
   const text = textarea.value.trim();
   if (!text) { showToast('Nothing to parse', 'warning'); return; }
@@ -25649,11 +25622,10 @@ function wf1ParseBatchData(text, sourceName) {
   showToast('Parsed ' + wf1BatchCsvData.length + ' rows from ' + sourceName, 'success');
   wf1Quantity = wf1BatchCsvData.length;
   
-  // If we're in Step 3B (early batch flow), show success and proceed button
-  if (wf1BatchSubStep === 'upload') {
+  // Loaded at step 3: plan the sheets next. Loaded at step 6: the sheet is already picked, so choose a template.
+  if (wf1Step === 3) {
     wf1ShowBatchLoadedSuccess();
   } else {
-    // Old flow (if called from step 6) - go to template
     wf1BatchSubStep = 'template';
     wf1RenderBatchTemplateStep();
   }
@@ -25661,8 +25633,7 @@ function wf1ParseBatchData(text, sourceName) {
 
 // Show success message after CSV loaded in Step 3B
 function wf1ShowBatchLoadedSuccess() {
-  const contentArea = document.getElementById('wf1Step3Content');
-  if (!contentArea) return;
+  const contentArea = document.getElementById('wf1Step3List');
   
   const spec = LABEL_TYPES[wf1LabelType];
   const lps = spec.cols * spec.rows;
@@ -25894,7 +25865,7 @@ function wf1RenderBatchTemplateStep() {
   
   // Built-in address template
   const addressMatch = bestTemplate === '__address__' ? ' selected' : '';
-  html += '<div class="wf1-batch-template-item' + addressMatch + '" onclick="wf1SelectBatchTemplate(\'__address__\')">' +
+  html += '<div class="wf1-batch-template-item' + addressMatch + '" onclick="wf1SelectBatchTemplate(\'__address__\', this)">' +
     '<div class="wf1-batch-template-header">' +
       '<div class="wf1-batch-template-name">📬 Standard Address' + (bestTemplate === '__address__' ? ' <span style="font-size:11px;color:var(--accent);">✓ Best match</span>' : '') + '</div>' +
       '<button class="wf1-template-edit-btn" onclick="event.stopPropagation(); wf1CloneBuiltinTemplate(\'__address__\')" title="Clone & customize">✏️</button>' +
@@ -25904,7 +25875,7 @@ function wf1RenderBatchTemplateStep() {
   
   // Built-in name tag template
   const nametagMatch = bestTemplate === '__nametag__' ? ' selected' : '';
-  html += '<div class="wf1-batch-template-item' + nametagMatch + '" onclick="wf1SelectBatchTemplate(\'__nametag__\')">' +
+  html += '<div class="wf1-batch-template-item' + nametagMatch + '" onclick="wf1SelectBatchTemplate(\'__nametag__\', this)">' +
     '<div class="wf1-batch-template-header">' +
       '<div class="wf1-batch-template-name">👋 Name Tag' + (bestTemplate === '__nametag__' ? ' <span style="font-size:11px;color:var(--accent);">✓ Best match</span>' : '') + '</div>' +
       '<button class="wf1-template-edit-btn" onclick="event.stopPropagation(); wf1CloneBuiltinTemplate(\'__nametag__\')" title="Clone & customize">✏️</button>' +
@@ -25917,7 +25888,7 @@ function wf1RenderBatchTemplateStep() {
     const lines = deserializeLines(t.text);
     const preview = lines.map(l => l.text).join(' · ');
     const isMatch = bestTemplate === t.id ? ' selected' : '';
-    html += '<div class="wf1-batch-template-item' + isMatch + '" onclick="wf1SelectBatchTemplate(\'' + t.id + '\')">' +
+    html += '<div class="wf1-batch-template-item' + isMatch + '" onclick="wf1SelectBatchTemplate(\'' + t.id + '\', this)">' +
       '<div class="wf1-batch-template-header">' +
         '<div class="wf1-batch-template-name">' + escapeHtml(t.name) + (bestTemplate === t.id ? ' <span style="font-size:11px;color:var(--accent);">✓ Best match</span>' : '') + '</div>' +
         '<button class="wf1-template-edit-btn" onclick="event.stopPropagation(); wf1EditUserTemplate(\'' + t.id + '\')" title="Edit template">✏️</button>' +
@@ -25935,17 +25906,10 @@ function wf1RenderBatchTemplateStep() {
   html += '</div></div>';
   area.innerHTML = html;
   document.getElementById('wf1ContentNextBtn').disabled = true;
-  
-  // If we have a clear best match, auto-select it after a short delay
-  if (bestTemplate) {
-    setTimeout(function() {
-      wf1SelectBatchTemplate(bestTemplate);
-    }, 500);
-  }
 }
 
-// Store batch workflow state for returning after template edit
-let wf1BatchReturnState = null;
+// The mailing-list template open in the full editor: { id, saved }. The wizard stays open underneath.
+let wf1TemplateEdit = null;
 
 // Clone a built-in template and open for editing
 function wf1CloneBuiltinTemplate(builtinId) {
@@ -25956,7 +25920,7 @@ function wf1CloneBuiltinTemplate(builtinId) {
     templateName = 'Address (Custom)';
     templateTokens = ['name', 'address', 'city', 'state', 'zip'];
   } else if (builtinId === '__nametag__') {
-    templateText = '{name}\n{title}';
+    templateText = 'center,14:{name}\ncenter,11:{title}';
     templateName = 'Name Tag (Custom)';
     templateTokens = ['name', 'title'];
   } else {
@@ -25975,16 +25939,6 @@ function wf1CloneBuiltinTemplate(builtinId) {
   savedTexts.push(newTemplate);
   saveSavedTexts();
   
-  // Save batch state so we can return
-  wf1BatchReturnState = {
-    labelType: wf1LabelType,
-    csvData: wf1BatchCsvData,
-    csvColumns: wf1BatchCsvColumns,
-    selectedSheet: wf1SelectedSheet,
-    multiSheetPlan: wf1MultiSheetPlan,
-    returnToTemplateId: newTemplate.id
-  };
-  
   showToast('Template cloned! Customize it in the editor.', 'success');
   
   // Open full editor with the new template
@@ -25993,16 +25947,6 @@ function wf1CloneBuiltinTemplate(builtinId) {
 
 // Edit an existing user template
 function wf1EditUserTemplate(templateId) {
-  // Save batch state so we can return
-  wf1BatchReturnState = {
-    labelType: wf1LabelType,
-    csvData: wf1BatchCsvData,
-    csvColumns: wf1BatchCsvColumns,
-    selectedSheet: wf1SelectedSheet,
-    multiSheetPlan: wf1MultiSheetPlan,
-    returnToTemplateId: templateId
-  };
-  
   // Open full editor with the template
   openFullEditorForTemplate(templateId);
 }
@@ -26021,102 +25965,28 @@ function wf1CreateNewTemplate() {
   savedTexts.push(newTemplate);
   saveSavedTexts();
   
-  // Save batch state so we can return
-  wf1BatchReturnState = {
-    labelType: wf1LabelType,
-    csvData: wf1BatchCsvData,
-    csvColumns: wf1BatchCsvColumns,
-    selectedSheet: wf1SelectedSheet,
-    multiSheetPlan: wf1MultiSheetPlan,
-    returnToTemplateId: newTemplate.id
-  };
-  
   showToast('New template created! Customize it in the editor.', 'success');
   
   // Open full editor with the new template
   openFullEditorForTemplate(newTemplate.id);
 }
 
-// Open full editor for a template and set up return to batch workflow
+// Open a template in the full editor, on top of the mailing-list wizard
 function openFullEditorForTemplate(templateId) {
-  const template = savedTexts.find(t => t.id === templateId);
-  if (!template) return;
-  
-  // Load template into full editor
-  const lines = deserializeLines(template.text);
-  fullEditorLines = lines.length > 0 ? lines : [{ text: '', align: 'left', fontSize: 11, bold: false, italic: false }];
-  fullEditorGraphics = template.graphics || { left: null, right: null };
-  fullEditorAlignV = template.alignV || 'center';
-  fullEditorBorder = template.border || null;
-  fullEditorCurrentTemplateId = templateId;
-  
-  // Show the full editor modal
-  const modal = document.getElementById('fullEditorModal');
-  if (modal) {
-    modal.style.display = 'flex';
-    renderFullEditor();
-    
-    // Add a "Return to Batch" button
-    const actions = modal.querySelector('.full-editor-actions');
-    if (actions && !document.getElementById('fullEditorReturnBatchBtn')) {
-      const returnBtn = document.createElement('button');
-      returnBtn.id = 'fullEditorReturnBatchBtn';
-      returnBtn.className = 'editor-btn';
-      returnBtn.style.cssText = 'background:var(--accent);color:white;';
-      returnBtn.textContent = '← Save & Return to Batch';
-      returnBtn.onclick = function() {
-        wf1SaveTemplateAndReturn();
-      };
-      actions.insertBefore(returnBtn, actions.firstChild);
-    }
-  }
+  openFullEditor(templateId, true);
+  setFePreviewType(wf1LabelType);
+  document.getElementById('fullEditorSubtitle').textContent = 'Save to go back to your mailing list';
+  wf1TemplateEdit = { id: templateId, saved: false };
 }
 
-// Save template changes and return to batch workflow
-function wf1SaveTemplateAndReturn() {
-  if (!wf1BatchReturnState) {
-    closeFullEditor();
-    return;
-  }
-  
-  // Save current editor state to template
-  const templateId = fullEditorCurrentTemplateId || wf1BatchReturnState.returnToTemplateId;
-  const template = savedTexts.find(t => t.id === templateId);
-  
-  if (template) {
-    template.text = serializeLines(fullEditorLines);
-    template.graphics = fullEditorGraphics;
-    template.alignV = fullEditorAlignV;
-    template.border = fullEditorBorder;
-    template.tokens = extractTokens(template.text);
-    template.modifiedAt = Date.now();
-    saveSavedTexts();
-    showToast('Template saved!', 'success');
-  }
-  
-  // Close editor
-  closeFullEditor();
-  
-  // Remove the return button
-  const returnBtn = document.getElementById('fullEditorReturnBatchBtn');
-  if (returnBtn) returnBtn.remove();
-  
-  // Restore batch state
-  wf1LabelType = wf1BatchReturnState.labelType;
-  wf1BatchCsvData = wf1BatchReturnState.csvData;
-  wf1BatchCsvColumns = wf1BatchReturnState.csvColumns;
-  wf1SelectedSheet = wf1BatchReturnState.selectedSheet;
-  wf1MultiSheetPlan = wf1BatchReturnState.multiSheetPlan;
-  
-  // Re-render template step with the edited template
+// The full editor closed: show the wizard's template list again, or carry on with the saved template
+function wf1FinishTemplateEdit() {
+  const edit = wf1TemplateEdit;
+  wf1TemplateEdit = null;
+  if (!document.getElementById('wf1Wizard').classList.contains('visible')) return;
   wf1BatchSubStep = 'template';
   wf1RenderBatchTemplateStep();
-  
-  // Auto-select the template we just edited
-  setTimeout(function() {
-    wf1SelectBatchTemplate(wf1BatchReturnState.returnToTemplateId);
-    wf1BatchReturnState = null;
-  }, 300);
+  if (edit.saved) wf1SelectBatchTemplate(edit.id);
 }
 
 // Detect the best template based on CSV column names
@@ -26191,7 +26061,7 @@ function wf1DetectBestTemplate(columns, userTemplates) {
   return bestId;
 }
 
-function wf1SelectBatchTemplate(templateId) {
+function wf1SelectBatchTemplate(templateId, item) {
   // Resolve template
   if (templateId === '__address__') {
     wf1BatchSelectedTemplate = {
@@ -26221,10 +26091,9 @@ function wf1SelectBatchTemplate(templateId) {
   }
   
   // Highlight selected
-  document.querySelectorAll('.wf1-batch-template-item').forEach(item => {
-    item.classList.remove('selected');
+  document.querySelectorAll('.wf1-batch-template-item').forEach(el => {
+    el.classList.toggle('selected', el === item);
   });
-  event.currentTarget.classList.add('selected');
   
   // Auto-map columns to tokens (returns token->column object)
   wf1BatchColumnMap = wf1AutoMapColumnsToTokens(wf1BatchCsvColumns, wf1BatchSelectedTemplate.tokens);
@@ -26748,15 +26617,12 @@ function printHtmlInFrame(printHtml) {
 
 // The one label an individual job repeats, with its picture, border and QR code
 function wf1ResolveLabel() {
-  let source = null;
-  let lines = wf1ContentLines;
-  if (wf1SelectedSavedTextId) {
-    source = getSavedText(wf1SelectedSavedTextId);
-    if (source) lines = deserializeLines(source.text);
-  } else {
-    source = wf1FeSnapshot; // back from the Full Editor
-  }
-  return { lines: lines, ...labelStyleOf(source) };
+  return { lines: wf1ContentLines, ...labelStyleOf(wf1LookSource()) };
+}
+
+// Where the label's look comes from: a style or the full editor first, then the saved label it started from
+function wf1LookSource() {
+  return wf1FeSnapshot || (wf1SelectedSavedTextId && getSavedText(wf1SelectedSavedTextId)) || null;
 }
 
 // Everything on a label besides its text
@@ -26865,32 +26731,8 @@ function wf1ExecuteCombinedPrint(sheetId, isNewSheet) {
   // Find positions respecting orientation
   const positions = wf1FindNextPositions(sh, spec, wf1Quantity, wf1Orientation);
   
-  // Build print manifest
-  let graphics = { left: null, right: null };
-  let alignV = 'center';
-  let border = null;
-  let barcode = null;
-  let resolvedLines = wf1ContentLines;
-  
-  if (wf1SelectedSavedTextId) {
-    const savedText = getSavedText(wf1SelectedSavedTextId);
-    if (savedText) {
-      resolvedLines = deserializeLines(savedText.text);
-      graphics = savedText.graphics || { left: null, right: null };
-      alignV = savedText.alignV || 'center';
-      border = savedText.border || null;
-      barcode = savedText.barcode || null;
-    }
-  } else if (wf1FeSnapshot) {
-    graphics = wf1FeSnapshot.graphics || { left: null, right: null };
-    alignV = wf1FeSnapshot.alignV || 'center';
-    border = wf1FeSnapshot.border || null;
-    barcode = wf1FeSnapshot.barcode || null;
-  }
-  
-  const printManifest = positions.map(function(idx) {
-    return { idx: idx, lines: resolvedLines, graphics: graphics, alignV: alignV, border: border, barcode: barcode };
-  });
+  const label = wf1ResolveLabel();
+  const printManifest = positions.map(function(idx) { return { idx: idx, ...label }; });
   
   // Build combined HTML: labels page + ID label page
   const printHtml = buildCombinedPrintHtml(sh, printManifest, sheetId);
@@ -28909,8 +28751,8 @@ function applyTemplate(template, record) {
   const lines = template.text.split('\n');
   return lines.map(line => {
     const colonIdx = line.indexOf(':');
-    if (colonIdx === -1) return line;
-    const prefix = line.substring(0, colonIdx + 1);
+    // Plain lines get the usual prefix, so a colon in the filled-in text isn't mistaken for one
+    const prefix = colonIdx === -1 ? 'left,11:' : line.substring(0, colonIdx + 1);
     let content = line.substring(colonIdx + 1);
     // Replace tokens
     content = content.replace(/\{([a-z][a-z0-9_]*)\}/gi, (match, tokenName) => {
@@ -29024,11 +28866,15 @@ async function createBatchJob() {
     };
 
     activeJob.sheetIds.push(sheetId);
+  }
 
-    // Inventory: deduct from stock if tracked
-    if (inventory[labelType]) {
-      recordInventoryUse(labelType, 1, 'batch');
-    }
+  // Take the sheets out of stock now; cancelling puts the unprinted ones back
+  const stockTaken = Math.min(sheetsNeeded, inventory[labelType]?.stock || 0);
+  if (stockTaken > 0) {
+    activeJob.sheetIds.slice(0, stockTaken).forEach(id => { sheets[id].fromStock = true; });
+    inventory[labelType].stock -= stockTaken;
+    saveInventory();
+    addInventoryEvent(labelType, 'print', -stockTaken, inventory[labelType].stock);
   }
 
   saveActiveJob();
@@ -29292,6 +29138,7 @@ function completeJob() {
     delete lastSheet.jobSheetIndex;
     delete lastSheet.jobRowStart;
     delete lastSheet.jobRowEnd;
+    delete lastSheet.fromStock;
     lastSheet.name = lastSheet.name.replace(/ #\d+$/, ' (partial)');
     // Delete other job sheets
     activeJob.sheetIds.slice(0, -1).forEach(shId => {
@@ -29351,15 +29198,10 @@ async function cancelJob() {
   jobHistory.unshift(historyEntry);
   saveJobHistory();
 
-  // Delete all job sheets
-  activeJob.sheetIds.forEach(shId => {
-    // Return inventory stock
-    const sh = sheets[shId];
-    if (sh && inventory[sh.labelType]) {
-      adjustInventory(sh.labelType, 1);
-    }
-    delete sheets[shId];
-  });
+  // Delete all job sheets, putting back the ones taken from stock and never printed on
+  const unused = activeJob.sheetIds.filter(id => sheets[id] && sheets[id].fromStock && sheets[id].printed.length === 0);
+  if (unused.length > 0) adjustInventory(activeJob.labelType, unused.length);
+  activeJob.sheetIds.forEach(id => { delete sheets[id]; });
 
   activeJob = null;
   saveActiveJob();
@@ -29810,7 +29652,7 @@ function safeLoad(key, defaultValue) {
 
 function exportAllData() {
   const data = {
-    version: '3.30.0-test',
+    version: '3.31.0-test',
     exportedAt: new Date().toISOString(),
     settings: settings,
     sheets: sheets,
@@ -30014,7 +29856,9 @@ document.addEventListener('keydown', e => {
     // Close any open workflows on Escape
     const wf1El = document.getElementById('wf1Wizard');
     const wf2El = document.getElementById('wf2Wizard');
-    if (wf1El && wf1El.classList.contains('visible')) {
+    if (wf1TemplateEdit) {
+      // the full editor is on top: leave the list behind it alone
+    } else if (wf1El && wf1El.classList.contains('visible')) {
       wf1Close();
     } else if (wf2El && wf2El.classList.contains('visible')) {
       wf2Close();
@@ -30102,7 +29946,7 @@ function init() {
   
   // Log stats for debugging
   const stats = getDataStats();
-  console.log('LabelKeeper v3.30.0-test initialized', stats);
+  console.log('LabelKeeper v3.31.0-test initialized', stats);
 }
 
 // ========== PRINT CARD AUTH HELPERS (must be global — called from onAuthStateChanged) ==========
