@@ -7,7 +7,7 @@
 <meta http-equiv="Pragma" content="no-cache">
 <meta http-equiv="Expires" content="0">
 <meta name="gs-app-id" content="labelkeeper">
-<meta name="version" content="3.32.0-test">
+<meta name="version" content="3.33.0-test">
 
 <!-- App Meta Tags -->
 <meta name="description" content="Print labels without wasting a single position. Track which spots on your label sheets have been used.">
@@ -7429,7 +7429,7 @@ body.dark-mode .wf1-narrowed-option.suggested::after {
   <header class="app-header">
     <div class="app-title">
       🏷️ LabelKeeper
-      <span class="version">v3.32.0-test</span>
+      <span class="version">v3.33.0-test</span>
     </div>
     <div class="header-actions">
       <div id="lkAuthUI"></div>
@@ -8952,7 +8952,7 @@ Examples:
     <div class="welcome-header">
       <div class="welcome-icon">🏷️</div>
       <div class="welcome-title">Welcome to LabelKeeper</div>
-      <div class="welcome-version">v3.32.0-test</div>
+      <div class="welcome-version">v3.33.0-test</div>
     </div>
     <div class="welcome-body">
       <div class="welcome-tagline">
@@ -13523,7 +13523,7 @@ function renderUnifiedLabelPreview(config, options = {}) {
   }
   
   // Border styles
-  const borderColor = border.color || '#000';
+  const borderColor = /^#[0-9a-f]{3,8}$/i.test(border.color) ? border.color : '#000';
   const defaultBorder = '2px solid #ddd';
   containerStyle += 'border-top:' + (border.top ? '2px solid ' + borderColor : defaultBorder) + ';';
   containerStyle += 'border-bottom:' + (border.bottom ? '2px solid ' + borderColor : defaultBorder) + ';';
@@ -13564,9 +13564,10 @@ function renderUnifiedLabelPreview(config, options = {}) {
       if (qrDataURL) {
         html += '<div style="flex-shrink:0;"><img src="' + qrDataURL + '" style="width:' + previewQRSize + 'px;height:' + previewQRSize + 'px;"></div>';
       }
-    } else if (hasLeftGfx) {
+    }
+    if (hasLeftGfx) {
       const gfx = graphics.left;
-      html += '<div style="flex-shrink:0;"><img src="' + gfx.data + '" style="width:' + previewGfxSize + 'px;height:' + previewGfxSize + 'px;object-fit:contain;"></div>';
+      html += '<div style="flex-shrink:0;"><img src="' + escapeAttr(gfx.data || '') + '" style="width:' + previewGfxSize + 'px;height:' + previewGfxSize + 'px;object-fit:contain;"></div>';
     }
 
     html += '<div style="flex:1;min-width:0;">';
@@ -13581,14 +13582,15 @@ function renderUnifiedLabelPreview(config, options = {}) {
     html += '</div>';
 
     // Right side
+    if (hasRightGfx) {
+      const gfx = graphics.right;
+      html += '<div style="flex-shrink:0;"><img src="' + escapeAttr(gfx.data || '') + '" style="width:' + previewGfxSize + 'px;height:' + previewGfxSize + 'px;object-fit:contain;"></div>';
+    }
     if (qrPosition === 'right' && barcode.data) {
       const qrDataURL = generateQRDataURL(barcode.data, 400);
       if (qrDataURL) {
         html += '<div style="flex-shrink:0;"><img src="' + qrDataURL + '" style="width:' + previewQRSize + 'px;height:' + previewQRSize + 'px;"></div>';
       }
-    } else if (hasRightGfx) {
-      const gfx = graphics.right;
-      html += '<div style="flex-shrink:0;"><img src="' + gfx.data + '" style="width:' + previewGfxSize + 'px;height:' + previewGfxSize + 'px;object-fit:contain;"></div>';
     }
 
     html += '</div>';
@@ -14265,17 +14267,46 @@ function savePrintHistory() {
   cloudStore.save('printHistory', printHistory);
 }
 
+// How much room pictures may take in print history, in characters. The browser holds about 5 million for the whole app.
+const HISTORY_PICTURE_ROOM = 500000;
+// A picture bigger than this isn't stored again when the saved label or template has it too
+const SHARED_PICTURE_ROOM = 5000;
+
 function addPrintHistoryEntry(entry) {
-  printHistory.unshift({
-    id: generateId('ph'),
-    timestamp: Date.now(),
-    ...entry
-  });
+  const id = generateId('ph');
+  printHistory.unshift({ id, timestamp: Date.now(), ...entry });
   // Keep last 100 entries
   if (printHistory.length > 100) {
     printHistory = printHistory.slice(0, 100);
   }
+  // The newest prints keep their pictures, as long as there is room
+  let room = HISTORY_PICTURE_ROOM;
+  for (const e of printHistory) {
+    if (!e.look) continue;
+    // wf2LookOf finds a picture that was left out here in the saved label
+    const saved = e.textId && getSavedText(e.textId);
+    const alsoSaved = saved && JSON.stringify(labelStyleOf(saved).graphics) === JSON.stringify(e.look.graphics);
+    e.look = lookToKeep(e.look, alsoSaved ? Math.min(room, SHARED_PICTURE_ROOM) : room);
+    room -= pictureSize(e.look);
+  }
   savePrintHistory();
+  return id;
+}
+
+function pictureSize(look) {
+  const g = look.graphics || {};
+  return [g.left, g.right].reduce((size, side) => size + ((side && side.data) || '').length, 0);
+}
+
+// A copy of a label's look to keep with a print or a list. Pictures that need more than `room` are left out, and it says so.
+function lookToKeep(source, room) {
+  const look = structuredClone(labelStyleOf(source));
+  if (source && source.pictureLeftOut) look.pictureLeftOut = true;
+  if (pictureSize(look) > room) {
+    look.graphics = { left: null, right: null };
+    look.pictureLeftOut = true;
+  }
+  return look;
 }
 
 // ========== CUSTOM TOKENS ==========
@@ -14549,7 +14580,7 @@ function cloneSavedText(id, newName) {
 
 function exportAllDataJSON() {
   const data = {
-    version: '3.32.0-test',
+    version: '3.33.0-test',
     exportedAt: new Date().toISOString(),
     sheets,
     savedTexts,
@@ -17057,7 +17088,7 @@ function aiConvLaunchWF2() {
       // Look for matching content in WF2's content browser
       var cards = document.querySelectorAll('#wf2ContentSelector .wf2-content-card');
       for (var i = 0; i < cards.length; i++) {
-        var nameEl = cards[i].querySelector('.wf2-content-card-name');
+        var nameEl = cards[i].querySelector('.wf2-content-card-title');
         if (nameEl && nameEl.textContent.toLowerCase().includes(params.savedContentName.toLowerCase())) {
           cards[i].click();
           showToast('Found matching content', 'success');
@@ -19636,8 +19667,10 @@ function renderQuickActions() {
   const seenContent = new Set();
   
   for (const entry of printHistory) {
+    const item = wf2ItemFromHistory(entry);
+    if (!item) continue; // nothing kept to print again
     // Create a key based on the content to deduplicate
-    const contentKey = (entry.lines || []).join('|') + '::' + entry.labelType;
+    const contentKey = JSON.stringify([item.listId || item.lines, item.labelType]);
     if (!seenContent.has(contentKey)) {
       seenContent.add(contentKey);
       uniqueActions.push(entry);
@@ -19658,7 +19691,7 @@ function renderQuickActions() {
       const lines = action.lines || [];
       // lines[0] may be a string or an object with .text property
       const firstLine = lines[0] ? (typeof lines[0] === 'string' ? lines[0] : lines[0].text || '') : '';
-      const preview = firstLine ? escapeHtml(firstLine.substring(0, 40)) : 'Untitled';
+      const preview = escapeHtml((firstLine || action.textName || 'Untitled').substring(0, 40));
       const labelType = action.labelType || '5160';
       const spec = LABEL_TYPES[labelType];
       
@@ -19705,33 +19738,9 @@ function formatTimeAgo(date) {
   return date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 }
 
-// T10: Quick action reprint - launches WF2 with the selected history item
+// T10: Quick action reprint - opens "Print Something Again" at the quantity of that print
 function quickActionReprint(historyId) {
-  const entry = printHistory.find(e => e.id === historyId);
-  if (!entry) return;
-  
-  // If entry has a textId, try to launch WF2 with that saved content
-  if (entry.textId) {
-    const savedText = savedTexts.find(t => t.id === entry.textId);
-    if (savedText) {
-      wf2Start();
-      // Auto-select the saved content
-      setTimeout(() => {
-        wf2SelectItem({
-          type: 'saved',
-          id: savedText.id,
-          name: savedText.name,
-          lines: savedText.lines,
-          labelType: savedText.labelType || entry.labelType
-        });
-        wf2ToStep2();
-      }, 50);
-      return;
-    }
-  }
-  
-  // Otherwise, route through reprint from history (falls back to WF2)
-  reprintFromHistory(historyId);
+  reprintFromHistory(historyId, true);
 }
 
 function goToTab(tabId) {
@@ -20824,7 +20833,8 @@ function printFromSheet(sheetId) {
         
         // Add to print history
         // Build a name from the texts being printed
-        const textNames = textIds.map(tid => {
+        const printedIds = [...new Set(printManifest.map(m => m.textId))];
+        const textNames = printedIds.map(tid => {
           const t = getSavedText(tid);
           return t ? t.name : 'Unknown';
         }).join(', ');
@@ -20834,7 +20844,12 @@ function printFromSheet(sheetId) {
           sheetName: sh.name,
           labelType: sh.labelType,
           count: totalLabels,
-          textIds: textIds
+          textIds: printedIds,
+          ...(printedIds.length === 1 ? {
+            textId: printedIds[0],
+            lines: printManifest[0].lines,
+            look: labelStyleOf(printManifest[0])
+          } : {})
         });
         
         // Show success and refresh
@@ -21642,8 +21657,8 @@ function buildLineStyleStr(line) {
   if (line.underline && line.strikethrough) style += 'text-decoration:underline line-through;';
   else if (line.underline) style += 'text-decoration:underline;';
   else if (line.strikethrough) style += 'text-decoration:line-through;';
-  if (line.color) style += 'color:' + line.color + ';';
-  if (line.fillColor) style += 'background-color:' + line.fillColor + ';';
+  if (line.color) style += 'color:' + escapeAttr(String(line.color)) + ';';
+  if (line.fillColor) style += 'background-color:' + escapeAttr(String(line.fillColor)) + ';';
   return style;
 }
 
@@ -21691,26 +21706,22 @@ function getFlexAlign(alignV) {
   return 'center';
 }
 
+// The text a label's QR code holds — fixedData bypasses text-line derivation (used by external integrations like Shir Glassworks)
+function qrTextOf(item) {
+  const bc = item.barcode;
+  if (!bc || !bc.enabled) return '';
+  if (bc.fixedData) return bc.fixedData;
+  const lineTexts = item.lines.map(l => l.text || '');
+  if (bc.encodeType === 'vcard') return generateVCard(lineTexts);
+  const text = lineTexts.filter(Boolean).join('\n');
+  return bc.encodeType === 'url' && !text.startsWith('http') ? 'https://' + text : text;
+}
+
 // Helper to generate QR code data URL for print (used by buildSheetPrintHtml and buildCombinedPrintHtml)
 function getQRDataURL(item, spec) {
   const bc = item.barcode;
   if (!bc || !bc.enabled) return null;
-
-  // Build text to encode — fixedData bypasses text-line derivation (used by external integrations like Shir Glassworks)
-  let textToEncode;
-  if (bc.fixedData) {
-    textToEncode = bc.fixedData;
-  } else {
-    textToEncode = item.lines.map(l => l.text || '').filter(Boolean).join('\n');
-
-    // Handle different encode types
-    if (bc.encodeType === 'vcard') {
-      const lineTexts = item.lines.map(l => l.text || '');
-      textToEncode = generateVCard(lineTexts);
-    } else if (bc.encodeType === 'url' && !textToEncode.startsWith('http')) {
-      textToEncode = 'https://' + textToEncode;
-    }
-  }
+  const textToEncode = qrTextOf(item);
 
   // Generate QR at high resolution for crisp print output (300 DPI)
   const qrSize = Math.floor(spec.labelH * 300 * 0.8);
@@ -21882,7 +21893,7 @@ function buildSheetPrintHtml(sh, manifest) {
           innerHtml += '<div class="print-qr" style="width:' + qrSize + 'in;height:' + qrSize + 'in;"><img src="' + qrDataURL + '"></div>';
         }
         if (gfx.left && gfx.left.data) {
-          innerHtml += '<div class="print-graphic" style="width:' + gfxW + 'in;"><img src="' + gfx.left.data + '"></div>';
+          innerHtml += '<div class="print-graphic" style="width:' + gfxW + 'in;"><img src="' + escapeAttr(gfx.left.data || '') + '"></div>';
         }
 
         // Center: text
@@ -21890,7 +21901,7 @@ function buildSheetPrintHtml(sh, manifest) {
 
         // Right side
         if (gfx.right && gfx.right.data) {
-          innerHtml += '<div class="print-graphic" style="width:' + gfxW + 'in;"><img src="' + gfx.right.data + '"></div>';
+          innerHtml += '<div class="print-graphic" style="width:' + gfxW + 'in;"><img src="' + escapeAttr(gfx.right.data || '') + '"></div>';
         }
         if (qrPosition !== 'left') {
           innerHtml += '<div class="print-qr" style="width:' + qrSize + 'in;height:' + qrSize + 'in;"><img src="' + qrDataURL + '"></div>';
@@ -21927,12 +21938,12 @@ function buildSheetPrintHtml(sh, manifest) {
         let innerHtml = '';
         if (gfx.left && gfx.left.data) {
           const leftW = (usableW * (gfx.left.widthPct || 20) / 100).toFixed(3);
-          innerHtml += '<div class="print-graphic" style="width:' + leftW + 'in;"><img src="' + gfx.left.data + '"></div>';
+          innerHtml += '<div class="print-graphic" style="width:' + leftW + 'in;"><img src="' + escapeAttr(gfx.left.data || '') + '"></div>';
         }
         innerHtml += '<div class="print-text-zone" style="justify-content:' + getFlexAlign(item.alignV) + ';">' + linesHtml + '</div>';
         if (gfx.right && gfx.right.data) {
           const rightW = (usableW * (gfx.right.widthPct || 20) / 100).toFixed(3);
-          innerHtml += '<div class="print-graphic" style="width:' + rightW + 'in;"><img src="' + gfx.right.data + '"></div>';
+          innerHtml += '<div class="print-graphic" style="width:' + rightW + 'in;"><img src="' + escapeAttr(gfx.right.data || '') + '"></div>';
         }
         html += '<div class="print-label print-label-gfx" style="top:' + top + 'in;left:' + left + 'in;width:' + spec.labelW + 'in;height:' + labelH + 'in;padding:0.08in 0.12in;">' + innerHtml + '</div>';
       } else {
@@ -23506,7 +23517,9 @@ function wf1DoSaveList() {
     name: 'Batch List (' + wf1BatchContent.length + ' items) - ' + new Date().toLocaleDateString(),
     createdAt: Date.now(),
     labelType: wf1LabelType,
-    content: wf1BatchContent, // Array of line arrays
+    // Array of line arrays. A blank label keeps an empty line, because the cloud drops empty lists.
+    content: wf1BatchContent.map(lines => lines.length ? lines : [{ text: '', align: 'left', fontSize: 11 }]),
+    look: lookToKeep(wf1ListStyle(), SHARED_PICTURE_ROOM), // a bigger picture comes from the template
     template: wf1BatchSelectedTemplate,
     columnMap: wf1BatchColumnMap
   };
@@ -23516,13 +23529,11 @@ function wf1DoSaveList() {
   window.savedLists.push(savedList);
   saveSavedLists();
   
-  // Update the most recent print history entry to reference this list
-  if (printHistory && printHistory.length > 0) {
-    const lastEntry = printHistory[printHistory.length - 1];
-    if (lastEntry.textName && lastEntry.textName.startsWith('Batch')) {
-      lastEntry.savedListId = listId;
-      savePrintHistory();
-    }
+  // Link the list to the print it came from
+  const entry = printHistory.find(e => wf1PrintResult && e.id === wf1PrintResult.historyId);
+  if (entry) {
+    entry.listId = listId;
+    savePrintHistory();
   }
   
   showToast('List saved! You can reprint via "Print Something Again"', 'success');
@@ -23552,6 +23563,21 @@ function getSavedList(listId) {
   return window.savedLists.find(l => l.id === listId);
 }
 
+// Save the label that was just printed, as it was printed. Returns its id.
+function wf1SaveContent() {
+  const newText = {
+    id: generateId('text'),
+    name: generateContentName(wf1ContentLines, wf1LabelType),
+    text: serializeLines(wf1ContentLines),
+    type: 'text',
+    ...structuredClone(labelStyleOf(wf1LookSource())),
+    createdAt: Date.now()
+  };
+  savedTexts.push(newText);
+  saveSavedTexts();
+  return newText.id;
+}
+
 // Link content to sheet (silent version for checkbox flow)
 function wf1DoLinkContent() {
   const result = wf1PrintResult;
@@ -23564,21 +23590,7 @@ function wf1DoLinkContent() {
   
   // Save content if not already saved
   if (!textId) {
-    const newText = {
-      id: generateId('text'),
-      name: generateContentName(wf1ContentLines, wf1LabelType),
-      text: serializeLines(wf1ContentLines.map(function(l) {
-        return { text: l.text, align: l.align, fontSize: l.fontSize, bold: false, italic: false, underline: false, strikethrough: false, color: '', fillColor: '', borders: '' };
-      })),
-      alignV: 'center',
-      type: 'text',
-      graphics: null,
-      border: labelStyleOf(wf1LookSource()).border,
-      createdAt: Date.now()
-    };
-    savedTexts.push(newText);
-    saveSavedTexts();
-    textId = newText.id;
+    textId = wf1SaveContent();
   }
   
   // Link to sheet
@@ -25307,7 +25319,7 @@ function wf1UpdateEditorPreview() {
     } else if (hasLeftGfx) {
       const gfx = graphics.left;
       const sz = gfx.size === 'S' ? 24 : gfx.size === 'L' ? 48 : 36;
-      html += '<div style="flex-shrink:0;"><img src="' + gfx.data + '" style="width:' + sz + 'px;height:' + sz + 'px;object-fit:contain;"></div>';
+      html += '<div style="flex-shrink:0;"><img src="' + escapeAttr(gfx.data || '') + '" style="width:' + sz + 'px;height:' + sz + 'px;object-fit:contain;"></div>';
     }
     html += '<div style="flex:1;min-width:0;">' + linesHtml + '</div>';
     if (qrPosition === 'right' && qrDataUrl) {
@@ -25315,7 +25327,7 @@ function wf1UpdateEditorPreview() {
     } else if (hasRightGfx) {
       const gfx = graphics.right;
       const sz = gfx.size === 'S' ? 24 : gfx.size === 'L' ? 48 : 36;
-      html += '<div style="flex-shrink:0;"><img src="' + gfx.data + '" style="width:' + sz + 'px;height:' + sz + 'px;object-fit:contain;"></div>';
+      html += '<div style="flex-shrink:0;"><img src="' + escapeAttr(gfx.data || '') + '" style="width:' + sz + 'px;height:' + sz + 'px;object-fit:contain;"></div>';
     }
     html += '</div>';
   } else {
@@ -26642,11 +26654,6 @@ function wf1LookSource() {
   return wf1FeSnapshot || (wf1SelectedSavedTextId && getSavedText(wf1SelectedSavedTextId)) || null;
 }
 
-// For print history: the border of a style or the full editor, which saved content doesn't have
-function wf1HistoryBorder(result) {
-  return wf1FeSnapshot && !result.isBatch ? { border: wf1FeSnapshot.border || null } : {};
-}
-
 // Everything on a label besides its text
 function labelStyleOf(source) {
   source = source || {};
@@ -26658,13 +26665,18 @@ function labelStyleOf(source) {
   };
 }
 
+// A mailing list takes its look from the saved template it uses
+function wf1ListStyle() {
+  const tplId = wf1BatchSelectedTemplate && wf1BatchSelectedTemplate.id;
+  return labelStyleOf(tplId ? getSavedText(tplId) : null);
+}
+
 // One entry per label to print, in order
 function wf1ResolveLabels() {
   if (wf1JobType !== 'batch') {
     return new Array(wf1Quantity).fill(wf1ResolveLabel());
   }
-  const tplId = wf1BatchSelectedTemplate && wf1BatchSelectedTemplate.id;
-  const style = labelStyleOf(tplId ? getSavedText(tplId) : null);
+  const style = wf1ListStyle();
   return wf1BatchContent.map(function(lines) { return { lines: lines, ...style }; });
 }
 
@@ -26909,11 +26921,11 @@ function buildCombinedPrintHtml(sh, manifest, sheetId) {
         innerHtml += '<div class="print-qr" style="width:' + qrSize + 'in;height:' + qrSize + 'in;"><img src="' + qrDataURL + '"></div>';
       }
       if (item.graphics.left && item.graphics.left.data) {
-        innerHtml += '<div class="print-graphic" style="width:' + gfxW + 'in;"><img src="' + item.graphics.left.data + '"></div>';
+        innerHtml += '<div class="print-graphic" style="width:' + gfxW + 'in;"><img src="' + escapeAttr(item.graphics.left.data || '') + '"></div>';
       }
       innerHtml += '<div class="print-text-zone" style="justify-content:' + flexAlign + ';">' + linesHtml + '</div>';
       if (item.graphics.right && item.graphics.right.data) {
-        innerHtml += '<div class="print-graphic" style="width:' + gfxW + 'in;"><img src="' + item.graphics.right.data + '"></div>';
+        innerHtml += '<div class="print-graphic" style="width:' + gfxW + 'in;"><img src="' + escapeAttr(item.graphics.right.data || '') + '"></div>';
       }
       if (qrPosition !== 'left' && qrDataURL) {
         innerHtml += '<div class="print-qr" style="width:' + qrSize + 'in;height:' + qrSize + 'in;"><img src="' + qrDataURL + '"></div>';
@@ -26952,14 +26964,14 @@ function buildCombinedPrintHtml(sh, manifest, sheetId) {
 
       if (hasGraphics && item.graphics.left) {
         const size = item.graphics.left.size === 'S' ? 0.3 : item.graphics.left.size === 'L' ? 0.6 : 0.45;
-        html += '<div class="print-graphic" style="width:' + size + 'in;height:' + size + 'in;margin-right:0.05in;"><img src="' + item.graphics.left.data + '"></div>';
+        html += '<div class="print-graphic" style="width:' + size + 'in;height:' + size + 'in;margin-right:0.05in;"><img src="' + escapeAttr(item.graphics.left.data || '') + '"></div>';
       }
 
       html += '<div class="print-text-zone" style="justify-content:' + flexAlign + ';">' + linesHtml + '</div>';
 
       if (hasGraphics && item.graphics.right) {
         const size = item.graphics.right.size === 'S' ? 0.3 : item.graphics.right.size === 'L' ? 0.6 : 0.45;
-        html += '<div class="print-graphic" style="width:' + size + 'in;height:' + size + 'in;margin-left:0.05in;"><img src="' + item.graphics.right.data + '"></div>';
+        html += '<div class="print-graphic" style="width:' + size + 'in;height:' + size + 'in;margin-left:0.05in;"><img src="' + escapeAttr(item.graphics.right.data || '') + '"></div>';
       }
 
       html += '</div>';
@@ -27211,7 +27223,7 @@ function wf1ConfirmPrint(success) {
       }
       // Add to print history
       const savedName = wf1SelectedSavedTextId ? getSavedText(wf1SelectedSavedTextId)?.name : generateContentName(wf1ContentLines, wf1LabelType);
-      addPrintHistoryEntry({
+      result.historyId = addPrintHistoryEntry({
         textName: result.isBatch ? 'Batch (' + result.totalLabels + ') across ' + result.sheetResults.length + ' sheets' : (savedName || 'Custom text'),
         count: result.totalLabels,
         labelType: wf1LabelType,
@@ -27219,7 +27231,7 @@ function wf1ConfirmPrint(success) {
         sheetName: result.sheetResults.map(function(sr) { return sheets[sr.sheetId] ? sheets[sr.sheetId].name : sr.sheetName; }).join(', '),
         lines: result.isBatch ? null : wf1ContentLines,
         textId: result.isBatch ? null : (wf1SelectedSavedTextId || null),
-        ...wf1HistoryBorder(result)
+        ...(result.isBatch ? {} : { look: labelStyleOf(wf1LookSource()) })
       });
     } else {
       const sh = sheets[result.sheetId];
@@ -27241,7 +27253,7 @@ function wf1ConfirmPrint(success) {
       } else {
         textName = wf1SelectedSavedTextId ? (getSavedText(wf1SelectedSavedTextId)?.name) : generateContentName(wf1ContentLines, wf1LabelType);
       }
-      addPrintHistoryEntry({
+      result.historyId = addPrintHistoryEntry({
         textName: textName || 'Custom text',
         count: result.totalLabels,
         labelType: wf1LabelType,
@@ -27249,7 +27261,7 @@ function wf1ConfirmPrint(success) {
         sheetName: sh ? sh.name : 'Unknown',
         lines: result.isBatch ? null : wf1ContentLines,
         textId: wf1SelectedSavedTextId || null,
-        ...wf1HistoryBorder(result)
+        ...(result.isBatch ? {} : { look: labelStyleOf(wf1LookSource()) })
       });
     }
     
@@ -27391,21 +27403,7 @@ function wf1LinkContent() {
   
   // Save content if not already saved
   if (!textId) {
-    const newText = {
-      id: generateId('text'),
-      name: generateContentName(wf1ContentLines, wf1LabelType),
-      text: serializeLines(wf1ContentLines.map(function(l) {
-        return { text: l.text, align: l.align, fontSize: l.fontSize, bold: false, italic: false, underline: false, strikethrough: false, color: '', fillColor: '', borders: '' };
-      })),
-      alignV: 'center',
-      type: 'text',
-      graphics: null,
-      border: labelStyleOf(wf1LookSource()).border,
-      createdAt: Date.now()
-    };
-    savedTexts.push(newText);
-    saveSavedTexts();
-    textId = newText.id;
+    textId = wf1SaveContent();
   }
   
   // Link to sheet
@@ -27526,6 +27524,7 @@ let wf2Quantity = 1;
 let wf2SelectedSheet = null; // { id, isNew }
 let wf2LabelType = null;
 let wf2ContentLines = [];
+let wf2ListDone = 0; // how many labels of a saved list are already printed, when it needs more than one sheet
 let wf2PrintResult = null;
 let wf2SearchQuery = '';
 
@@ -27545,6 +27544,7 @@ function wf2Start() {
   wf2SelectedSheet = null;
   wf2LabelType = null;
   wf2ContentLines = [];
+  wf2ListDone = 0;
   wf2PrintResult = null;
   wf2SearchQuery = '';
   
@@ -27593,7 +27593,18 @@ function wf2Back() {
     wf2Close();
     return;
   }
+  // Once a print is answered, its preview is out of date: the spots are used, or its new sheet is gone
+  if (wf2Step === 5 && wf2PrintResult && wf2PrintResult.answered) {
+    if (wf2PrintResult.answered === 'failed') wf2TryAgain();
+    else if (wf2RestOfList() > 0) wf2PrintRestOfList();
+    else wf2Start();
+    return;
+  }
   wf2Step--;
+  // These steps are skipped when the app already knows the answer, so they may still be empty
+  if (wf2Step === 1) wf2FilterContent(wf2SearchQuery);
+  if (wf2Step === 2) wf2RenderQuantity();
+  if (wf2Step === 3) wf2RenderSheetCheck();
   wf2ShowStep('wf2Step' + wf2Step);
 }
 
@@ -27713,7 +27724,7 @@ function wf2BuildContentListHtml(filter) {
   }
   
   // Section 2: Recent print history
-  // Filter out batch entries that don't have saved list data (they can't be reprinted)
+  // Leave out prints whose labels weren't kept (they can't be reprinted)
   const filteredHist = printHistory.filter(e => {
     // Apply search filter
     if (f && !(
@@ -27721,12 +27732,7 @@ function wf2BuildContentListHtml(filter) {
       (e.sheetName && e.sheetName.toLowerCase().includes(f))
     )) return false;
     
-    // If it's a batch job, it must have savedListId to be reprintable
-    if (e.textName && e.textName.startsWith('Batch')) {
-      return e.savedListId && getSavedList(e.savedListId);
-    }
-    
-    return true;
+    return !!wf2ItemFromHistory(e);
   }).slice(0, 10);
   if (filteredHist.length > 0) {
     html += '<div class="wf2-section-label">🕐 Recent Prints</div>';
@@ -27740,8 +27746,8 @@ function wf2BuildContentListHtml(filter) {
       const typeName = spec ? spec.name : entry.labelType;
       
       // Check if this is a batch job with saved list
-      const isBatch = entry.textName && entry.textName.startsWith('Batch');
-      const savedList = entry.savedListId ? getSavedList(entry.savedListId) : null;
+      const isBatch = isListPrint(entry);
+      const { batchContent, listDone } = wf2ItemFromHistory(entry);
       
       // Check if same sheet still exists and has room
       const sh = entry.sheetId ? sheets[entry.sheetId] : null;
@@ -27750,8 +27756,8 @@ function wf2BuildContentListHtml(filter) {
       
       // Build context
       let contextLine = dateStr + ' · ' + count + ' label' + (count !== 1 ? 's' : '') + ' · ' + typeName;
-      if (savedList) {
-        contextLine += '<br><span style="color:var(--accent);">📋 List saved — ' + savedList.content.length + ' items</span>';
+      if (batchContent) {
+        contextLine += '<br><span style="color:var(--accent);">📋 List saved — ' + batchContent.length + ' items' + (listDone ? ', ' + (batchContent.length - listDone) + ' still to print' : '') + '</span>';
       } else if (sh && !sh.retired) {
         contextLine += '<br><span style="color:var(--text-muted);">Sheet: "' + escapeHtml(sh.name) + '" (' + sheetRemaining + ' spot' + (sheetRemaining !== 1 ? 's' : '') + ' left)</span>';
       }
@@ -27880,52 +27886,10 @@ function wf2SelectItem(id, type) {
     if (histMatch) wf2SelectedItem.lastQty = histMatch.count;
     
   } else if (type === 'history') {
-    const entryId = id.replace('hist_', '');
-    const entry = printHistory.find(e => e.id === entryId);
-    if (!entry) return;
-    
-    // Check if this is a batch job with saved list
-    const isBatch = entry.textName && entry.textName.startsWith('Batch');
-    const savedList = entry.savedListId ? getSavedList(entry.savedListId) : null;
-    
-    if (isBatch && savedList) {
-      // Batch job with saved list - load batch content
-      wf2SelectedItem = {
-        type: 'batch',
-        id: id,
-        savedListId: entry.savedListId,
-        sheetId: entry.sheetId || null,
-        labelType: entry.labelType || savedList.labelType || '5160',
-        batchContent: savedList.content, // Array of line arrays
-        lastQty: entry.count || savedList.content.length,
-        textName: entry.textName || 'Batch List'
-      };
-    } else {
-      // Regular history entry
-      // Try to get full lines from history entry or reconstruct from saved text
-      let lines;
-      if (entry.lines && entry.lines.length > 0) {
-        lines = entry.lines;
-      } else if (entry.textId) {
-        const text = getSavedText(entry.textId);
-        if (text) lines = wf2ResolveLinesFromSavedText(text);
-      }
-      if (!lines || lines.length === 0) {
-        lines = [{ text: entry.textName || 'Label', align: 'left', fontSize: 11 }];
-      }
-      
-      wf2SelectedItem = {
-        type: 'history',
-        id: id,
-        textId: entry.textId || null,
-        sheetId: entry.sheetId || null,
-        labelType: entry.labelType || '5160',
-        lines: lines,
-        ...('border' in entry ? { border: entry.border } : {}),
-        lastQty: entry.count || 1,
-        textName: entry.textName || 'Labels'
-      };
-    }
+    const entry = printHistory.find(e => 'hist_' + e.id === id);
+    const item = entry && wf2ItemFromHistory(entry);
+    if (!item) return;
+    wf2SelectedItem = item;
     
   } else if (type === 'saved') {
     const textId = id.replace('saved_', '');
@@ -27959,6 +27923,67 @@ function wf2SelectItem(id, type) {
   document.getElementById('wf2Step1NextBtn').disabled = false;
 }
 
+// A print of a mailing list. History doesn't keep its labels; they are only there if the list was saved.
+function isListPrint(entry) {
+  return entry.type === 'batch' || (!entry.lines && !entry.textIds && (entry.textName || '').startsWith('Batch'));
+}
+
+function wf2SavedListFor(entry) {
+  if (!isListPrint(entry) || entry.type === 'batch') return null;
+  if (entry.listId) return getSavedList(entry.listId) || null;
+  // Versions before 3.33 noted a saved list (savedListId) on the wrong print. A list was saved
+  // right after its print, so it belongs to the last list printed before it was saved.
+  return asList(window.savedLists).find(list =>
+    !printHistory.some(e => e.listId === list.id) &&
+    list.labelType === entry.labelType && asList(list.content).length === entry.count &&
+    printHistory.find(e => isListPrint(e) && e.type !== 'batch' && e.timestamp <= list.createdAt) === entry
+  ) || null;
+}
+
+// What a past print needs to be printed again, or null if its labels weren't kept
+function wf2ItemFromHistory(entry) {
+  const base = {
+    id: 'hist_' + entry.id,
+    sheetId: entry.sheetId || null,
+    labelType: entry.labelType || '5160',
+    textName: entry.textName || 'Labels'
+  };
+  if (isListPrint(entry)) {
+    const list = wf2SavedListFor(entry);
+    const content = list ? asList(list.content) : [];
+    if (content.length === 0) return null;
+    // Where to go on: only the latest print of a list knows, and only while the list is still the same
+    const isLatest = printHistory.find(e => e.listId === list.id) === entry;
+    const listDone = isLatest && entry.listSize === content.length ? entry.listDone || 0 : 0;
+    return { ...base, type: 'batch', listId: list.id, look: list.look, styleId: list.template && list.template.id, batchContent: content, listDone, lastQty: content.length };
+  }
+  const textIds = asList(entry.textIds);
+  const textId = entry.textId || (textIds.length === 1 ? textIds[0] : null);
+  const savedText = textId ? getSavedText(textId) : null;
+  const lines = entry.lines && entry.lines.length > 0 ? entry.lines : savedText ? wf2ResolveLinesFromSavedText(savedText) : null;
+  if (!lines) return null;
+  return { ...base, type: 'history', textId, lines, look: entry.look, ...('border' in entry ? { border: entry.border } : {}), lastQty: entry.count || 1 };
+}
+
+// Everything besides the text: as it was printed, or as the saved label looks now
+function wf2LookOf(item) {
+  const savedId = item.styleId || item.textId;
+  const saved = labelStyleOf(savedId ? getSavedText(savedId) : null);
+  if (!item.look) return 'border' in item ? { ...saved, border: item.border } : saved; // 3.32 kept only the border
+  const look = labelStyleOf(item.look);
+  if (!item.look.pictureLeftOut) return look;
+  return pictureSize(saved) > 0 ? { ...look, graphics: saved.graphics } : { ...look, pictureLeftOut: true };
+}
+
+// One entry per label still to print, in order
+function wf2LabelsToPrint() {
+  const look = wf2LookOf(wf2SelectedItem);
+  if (wf2SelectedItem.type === 'batch') {
+    return wf2SelectedItem.batchContent.slice(wf2ListDone).map(lines => ({ lines, ...look }));
+  }
+  return new Array(wf2Quantity).fill({ lines: wf2ContentLines, ...look });
+}
+
 // Resolve a saved text object into lines array for printing
 function wf2ResolveLinesFromSavedText(text) {
   if (!text || !text.text) return [{ text: 'Label', align: 'left', fontSize: 11 }];
@@ -27984,39 +28009,39 @@ function wf2ToStep2() {
   wf2Step = 2;
   
   // For batch items, skip quantity step - they reprint the whole list
+  wf2ListDone = 0;
   if (wf2SelectedItem.type === 'batch') {
-    wf2Quantity = wf2SelectedItem.batchContent.length;
-    wf2BatchContent = wf2SelectedItem.batchContent;
-    wf2IsBatchReprint = true;
-    wf2RenderBatchQuantityCheck();
+    wf2ListDone = wf2SelectedItem.listDone || 0;
+    wf2Quantity = wf2SelectedItem.batchContent.length - wf2ListDone;
   } else {
     wf2Quantity = wf2SelectedItem.lastQty || 1;
     wf2ContentLines = wf2SelectedItem.lines;
-    wf2IsBatchReprint = false;
-    wf2RenderQuantityCheck();
   }
+  wf2RenderQuantity();
   
   wf2ShowStep('wf2Step2');
 }
 
-// Track batch reprint state
-let wf2BatchContent = [];
-let wf2IsBatchReprint = false;
+function wf2RenderQuantity() {
+  if (wf2SelectedItem.type === 'batch') wf2RenderBatchQuantityCheck();
+  else wf2RenderQuantityCheck();
+}
 
 // Render quantity check for batch reprints
 function wf2RenderBatchQuantityCheck() {
   const container = document.getElementById('wf2QuantityContent');
   const item = wf2SelectedItem;
-  const count = item.batchContent.length;
+  const content = item.batchContent.slice(wf2ListDone);
+  const count = content.length;
   const spec = LABEL_TYPES[wf2LabelType];
   const perSheet = spec ? (spec.cols * spec.rows) : 30;
   const sheetsNeeded = Math.ceil(count / perSheet);
   
   const html = '<div class="wf2-qty-section">' +
-    '<div class="wf2-qty-prompt">Reprinting saved list with <strong>' + count + ' labels</strong></div>' +
+    '<div class="wf2-qty-prompt">' + (wf2ListDone ? 'The rest of your list: ' : 'Reprinting saved list with ') + '<strong>' + count + ' label' + (count !== 1 ? 's' : '') + '</strong></div>' +
     '<div class="wf2-batch-reprint-preview">' +
       '<div class="wf2-batch-preview-scroll" style="max-height:200px;">' +
-        item.batchContent.slice(0, 5).map(function(lines, i) {
+        content.slice(0, 5).map(function(lines, i) {
           return '<div class="wf2-batch-preview-item">' + 
             lines.map(function(l) { return '<div>' + escapeHtml(l.text) + '</div>'; }).join('') +
           '</div>';
@@ -28025,9 +28050,16 @@ function wf2RenderBatchQuantityCheck() {
       '</div>' +
     '</div>' +
     '<div class="wf2-qty-hint">' + count + ' labels = ' + sheetsNeeded + ' sheet' + (sheetsNeeded !== 1 ? 's' : '') + ' of ' + (spec ? spec.name : wf2LabelType) + '</div>' +
+    (wf2ListDone ? '<button class="wizard-btn wizard-btn-secondary" style="margin-top:12px;" onclick="wf2PrintWholeList()">Print the whole list instead</button>' : '') +
   '</div>';
   
   container.innerHTML = html;
+}
+
+function wf2PrintWholeList() {
+  wf2ListDone = 0;
+  wf2Quantity = wf2SelectedItem.batchContent.length;
+  wf2RenderBatchQuantityCheck();
 }
 
 function wf2RenderQuantityCheck() {
@@ -28290,7 +28322,6 @@ function wf2RenderPreview() {
   
   const spec = LABEL_TYPES[wf2LabelType];
   const typeName = spec ? spec.name : wf2LabelType;
-  const lines = wf2ContentLines;
   const positions = spec ? wf1FindNextPositions(sh, spec, wf2Quantity, 'next') : [];
   const whichSheets = describeSheetsToLoad(sh, positions);
   
@@ -28302,39 +28333,24 @@ function wf2RenderPreview() {
   if (positions.length < wf2Quantity) {
     html += '<div class="wf2-sheet-status warn">' +
       '<div class="wf2-sheet-status-icon">⚠️</div>' +
-      '<div class="wf2-sheet-status-text">Only ' + positions.length + ' of ' + wf2Quantity + ' labels fit here. Print the other ' + (wf2Quantity - positions.length) + ' on another sheet.</div>' +
+      '<div class="wf2-sheet-status-text">Only ' + positions.length + ' of ' + wf2Quantity + ' labels fit here. ' + (wf2SelectedItem.type === 'batch' ? 'After this, you can print the other ' : 'Print the other ') + (wf2Quantity - positions.length) + ' on another sheet.</div>' +
     '</div>';
   }
   
-  // Get full label config from saved content if available
-  let graphics = null;
-  let border = null;
-  let barcode = null;
-  let alignV = 'center';
-  
-  if (wf2SelectedItem && wf2SelectedItem.textId) {
-    const savedText = getSavedText(wf2SelectedItem.textId);
-    if (savedText) {
-      graphics = savedText.graphics || null;
-      border = savedText.border || null;
-      barcode = savedText.barcode || null;
-      alignV = savedText.alignV || 'center';
-    }
+  // The same labels that print
+  const labels = wf2LabelsToPrint().slice(0, positions.length);
+  if (labels.length > 0 && labels[0].pictureLeftOut) {
+    html += '<div class="wf2-sheet-status warn">' +
+      '<div class="wf2-sheet-status-icon">⚠️</div>' +
+      '<div class="wf2-sheet-status-text">This label had a picture that wasn\'t kept, so it prints without it. To get the picture, use "Print Something New".</div>' +
+    '</div>';
   }
-  if (wf2SelectedItem && 'border' in wf2SelectedItem) border = wf2SelectedItem.border;
-  
-  // Use unified label preview with full chrome (graphics, border, barcode, alignV)
-  if (lines && lines.length > 0) {
-    html += '<div class="wf1-preview-frame">';
-    html += renderUnifiedLabelPreview({
-      lines: lines,
-      graphics: graphics,
-      border: border,
-      barcode: barcode,
-      alignV: alignV,
-      labelType: wf2LabelType
-    }, { showPlaceholder: false });
-    html += '</div>';
+  const shown = wf2SelectedItem.type === 'batch' ? labels.slice(0, 5) : labels.slice(0, 1);
+  for (const label of shown) {
+    html += '<div class="wf1-preview-frame">' + renderUnifiedLabelPreview({ ...label, barcode: label.barcode && { ...label.barcode, data: qrTextOf(label) }, labelType: wf2LabelType }, { showPlaceholder: false }) + '</div>';
+  }
+  if (wf2SelectedItem.type === 'batch' && labels.length > shown.length) {
+    html += '<div style="font-size:12px; color:var(--text-muted); text-align:center; padding:8px;">...and ' + (labels.length - shown.length) + ' more</div>';
   }
   
   // Safari print preview warning
@@ -28358,11 +28374,8 @@ function wf2ExecutePrint() {
     return;
   }
   
-  // Use the saved label if there is one, for its picture, border and QR code
-  const savedText = wf2SelectedItem && wf2SelectedItem.textId ? getSavedText(wf2SelectedItem.textId) : null;
-  const label = { lines: wf2ContentLines, ...labelStyleOf(savedText) }; // the same text the preview shows
-  if (wf2SelectedItem && 'border' in wf2SelectedItem) label.border = wf2SelectedItem.border;
-  const printManifest = positions.map(function(idx) { return { idx: idx, ...label }; });
+  const labels = wf2LabelsToPrint(); // the same labels the preview shows
+  const printManifest = positions.map(function(idx, i) { return { idx: idx, ...labels[i] }; });
   
   // Use the canonical buildSheetPrintHtml (same as sheets tab print button)
   printHtmlInFrame(buildSheetPrintHtml(sh, printManifest));
@@ -28373,7 +28386,7 @@ function wf2ExecutePrint() {
     isNewSheet: wf2SelectedSheet.isNew,
     positions: positions,
     totalLabels: positions.length,
-    isBatch: false
+    isBatch: wf2SelectedItem.type === 'batch'
   };
   
   // Go to post-print step
@@ -28411,7 +28424,8 @@ function wf2RenderPostPrint() {
 
 function wf2ConfirmPrint(success) {
   const result = wf2PrintResult;
-  if (!result) return;
+  if (!result || result.answered) return;
+  result.answered = success ? 'printed' : 'failed';
   
   const sh = sheets[result.sheetId];
   
@@ -28428,17 +28442,26 @@ function wf2ConfirmPrint(success) {
     markPositionsPrinted(result.sheetId, result.positions);
     
     // Add to print history (G6 fix: store full lines, G7 fix: store quantity)
-    const textName = wf2SelectedItem ? wf2SelectedItem.textName : 'Reprint';
-    addPrintHistoryEntry({
-      textName: textName,
+    const listDone = wf2RestOfList() > 0 ? wf2ListDone + result.totalLabels : 0;
+    if (result.isBatch) {
+      // A print from before 3.33 that this list was found for now gets its link
+      const from = printHistory.find(e => 'hist_' + e.id === wf2SelectedItem.id);
+      if (from) from.listId = wf2SelectedItem.listId;
+    }
+    const historyId = addPrintHistoryEntry({
+      textName: result.isBatch ? 'Batch (' + result.totalLabels + ')' : wf2SelectedItem.textName,
       count: result.totalLabels,
       labelType: wf2LabelType,
       sheetId: result.sheetId,
       sheetName: sh ? sh.name : 'Unknown',
-      lines: wf2ContentLines,
-      textId: wf2SelectedItem ? wf2SelectedItem.textId : null,
-      ...(wf2SelectedItem && 'border' in wf2SelectedItem ? { border: wf2SelectedItem.border } : {})
+      ...(result.isBatch ? { listId: wf2SelectedItem.listId, listDone, listSize: wf2SelectedItem.batchContent.length } : {
+        lines: wf2ContentLines,
+        textId: wf2SelectedItem.textId || null,
+        look: wf2LookOf(wf2SelectedItem)
+      })
     });
+    // Going back to the start continues from this print
+    if (result.isBatch) wf2SelectedItem = { ...wf2SelectedItem, id: 'hist_' + historyId, listDone };
     
     wf2ShowPostPrintOptions();
     
@@ -28454,6 +28477,9 @@ function wf2ConfirmPrint(success) {
       '<div class="wf1-postprint-icon">↩️</div>' +
       '<div class="wf1-postprint-msg">Print cancelled</div>' +
       '<div class="wf1-postprint-detail">No labels were marked as used.</div>' +
+      '<div class="wf1-postprint-actions">' +
+        '<button class="wf1-postprint-btn primary" onclick="wf2TryAgain()"><span>🔄</span><span>Try again</span></button>' +
+      '</div>' +
     '</div>';
     
     document.getElementById('wf2Step5Actions').style.display = 'flex';
@@ -28473,6 +28499,13 @@ function wf2ShowPostPrintOptions() {
   
   html += '<div class="wf1-postprint-actions">';
   
+  const restOfList = wf2RestOfList();
+  if (restOfList > 0) {
+    html += '<button class="wf1-postprint-btn primary" onclick="wf2PrintRestOfList()">' +
+      '<span>🖨️</span><span>Print the other ' + restOfList + ' label' + (restOfList !== 1 ? 's' : '') + ' of the list</span>' +
+    '</button>';
+  }
+  
   // Offer QR back label if sheet doesn't have one
   if (sh && !sh.hasBackLabel) {
     html += '<button class="wf1-postprint-btn" onclick="wf2PrintBackLabel()">' +
@@ -28491,6 +28524,28 @@ function wf2ShowPostPrintOptions() {
   content.innerHTML = html;
   
   document.getElementById('wf2Step5Actions').style.display = 'flex';
+}
+
+// How many labels of a saved list are still to print after this print
+function wf2RestOfList() {
+  return wf2PrintResult && wf2PrintResult.isBatch ? wf2SelectedItem.batchContent.length - wf2ListDone - wf2PrintResult.totalLabels : 0;
+}
+
+// The print failed. A new sheet made for it is gone, so ask for a sheet again.
+function wf2TryAgain() {
+  wf2PrintResult = null;
+  if (sheets[wf2SelectedSheet.id]) { wf2ToStep4(); return; }
+  wf2SelectedSheet = null;
+  wf2ToStep3();
+}
+
+// The list didn't fit on one sheet: carry on where it stopped
+function wf2PrintRestOfList() {
+  wf2ListDone += wf2PrintResult.totalLabels;
+  wf2Quantity = wf2SelectedItem.batchContent.length - wf2ListDone;
+  wf2PrintResult = null;
+  wf2SelectedSheet = null;
+  wf2ToStep3();
 }
 
 function wf2PrintBackLabel() {
@@ -28519,18 +28574,25 @@ function wf2SplitRemaining() {
 // HISTORY REPRINT — Routes through WF2
 // ============================================================================
 
-function reprintFromHistory(entryId) {
+function reprintFromHistory(entryId, skipToQuantity) {
   if (settings.deviceRole === 'satellite') {
     showToast('Printing is only available on your primary device', 'info');
     return;
   }
   const entry = printHistory.find(function(e) { return e.id === entryId; });
   if (!entry) return;
+  if (!wf2ItemFromHistory(entry)) {
+    showToast(isListPrint(entry) ? 'That list wasn\'t saved, so it can\'t be printed again from here. Use "Print Something New".' :
+      asList(entry.textIds).length > 1 ? 'That print had several different labels. Print them again from the Sheets tab.' :
+      'The label from that print wasn\'t kept, so it can\'t be printed again.', 'warning', 6000);
+    return;
+  }
   
   // Route through WF2 — start it, then auto-select this history entry
   wf2Start();
   setTimeout(function() {
     wf2SelectItem('hist_' + entry.id, 'history');
+    if (skipToQuantity) wf2ToStep2();
   }, 50);
 }
 
@@ -29675,7 +29737,7 @@ function safeLoad(key, defaultValue) {
 
 function exportAllData() {
   const data = {
-    version: '3.32.0-test',
+    version: '3.33.0-test',
     exportedAt: new Date().toISOString(),
     settings: settings,
     sheets: sheets,
@@ -29969,7 +30031,7 @@ function init() {
   
   // Log stats for debugging
   const stats = getDataStats();
-  console.log('LabelKeeper v3.32.0-test initialized', stats);
+  console.log('LabelKeeper v3.33.0-test initialized', stats);
 }
 
 // ========== PRINT CARD AUTH HELPERS (must be global — called from onAuthStateChanged) ==========
