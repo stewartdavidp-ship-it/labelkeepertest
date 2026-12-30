@@ -7,7 +7,7 @@
 <meta http-equiv="Pragma" content="no-cache">
 <meta http-equiv="Expires" content="0">
 <meta name="gs-app-id" content="labelkeeper">
-<meta name="version" content="3.31.0-test">
+<meta name="version" content="3.32.0-test">
 
 <!-- App Meta Tags -->
 <meta name="description" content="Print labels without wasting a single position. Track which spots on your label sheets have been used.">
@@ -7429,7 +7429,7 @@ body.dark-mode .wf1-narrowed-option.suggested::after {
   <header class="app-header">
     <div class="app-title">
       🏷️ LabelKeeper
-      <span class="version">v3.31.0-test</span>
+      <span class="version">v3.32.0-test</span>
     </div>
     <div class="header-actions">
       <div id="lkAuthUI"></div>
@@ -8952,7 +8952,7 @@ Examples:
     <div class="welcome-header">
       <div class="welcome-icon">🏷️</div>
       <div class="welcome-title">Welcome to LabelKeeper</div>
-      <div class="welcome-version">v3.31.0-test</div>
+      <div class="welcome-version">v3.32.0-test</div>
     </div>
     <div class="welcome-body">
       <div class="welcome-tagline">
@@ -14549,7 +14549,7 @@ function cloneSavedText(id, newName) {
 
 function exportAllDataJSON() {
   const data = {
-    version: '3.31.0-test',
+    version: '3.32.0-test',
     exportedAt: new Date().toISOString(),
     sheets,
     savedTexts,
@@ -21723,6 +21723,19 @@ function getQRDataURL(item, spec) {
   }
 }
 
+// A label's border, as its own box under the label: it never moves the text or crosses a QR code. All sizes are in inches.
+// It sits slightly inside the edge, so a small shift in the printer doesn't push it onto the next label.
+function printBorderHtml(border, top, left, width, height, isRound) {
+  const sides = ['top', 'right', 'bottom', 'left'].filter(function(side) { return border && border[side]; });
+  if (!sides.length) return '';
+  const inset = Math.min(0.05, height * 0.03);
+  const color = /^#[0-9a-f]{3,8}$/i.test(border.color) ? border.color : '#000000';
+  return '<div class="print-border" style="position:absolute;box-sizing:border-box;' +
+    'top:' + (top + inset) + 'in;left:' + (left + inset) + 'in;width:' + (width - 2 * inset) + 'in;height:' + (height - 2 * inset) + 'in;' +
+    (isRound ? 'border-radius:50%;' : '') +
+    sides.map(function(side) { return 'border-' + side + ':2px solid ' + color + ';'; }).join('') + '"></div>';
+}
+
 function buildSheetPrintHtml(sh, manifest) {
   const spec = LABEL_TYPES[sh.labelType];
   const lps = spec.cols * spec.rows;
@@ -21827,12 +21840,14 @@ function buildSheetPrintHtml(sh, manifest) {
       const bc = item.barcode;
       const hasQR = bc && bc.enabled && bc.type === 'qr';
       
+      if (!isTentCard) html += printBorderHtml(item.border, top, left, spec.labelW, labelH, isRound);
+      
       if (isTentCard) {
         // Tent card rendering (no QR support for now)
         html += '<div class="print-label tent-card" style="top:' + top + 'in;left:' + left + 'in;width:' + spec.labelW + 'in;height:' + labelH + 'in;">';
         html += '<div class="fold-line"></div>';
-        html += '<div class="tent-top"><div class="print-text-zone">' + linesHtml + '</div></div>';
-        html += '<div class="tent-bottom"><div class="print-text-zone">' + linesHtml + '</div></div>';
+        html += '<div class="tent-top"><div class="print-text-zone">' + linesHtml + '</div>' + printBorderHtml(item.border, 0, 0, spec.labelW, labelH / 2) + '</div>';
+        html += '<div class="tent-bottom"><div class="print-text-zone">' + linesHtml + '</div>' + printBorderHtml(item.border, 0, 0, spec.labelW, labelH / 2) + '</div>';
         html += '</div>';
       } else if (isRound) {
         // Round label rendering - content centered
@@ -23558,6 +23573,7 @@ function wf1DoLinkContent() {
       alignV: 'center',
       type: 'text',
       graphics: null,
+      border: labelStyleOf(wf1LookSource()).border,
       createdAt: Date.now()
     };
     savedTexts.push(newText);
@@ -26540,8 +26556,9 @@ function wf1RenderPreview() {
     const extras = [];
     if (batchTemplate && batchTemplate.barcode && batchTemplate.barcode.enabled) extras.push('QR code');
     if (batchTemplate && batchTemplate.graphics && (batchTemplate.graphics.left || batchTemplate.graphics.right)) extras.push('picture');
+    if (batchTemplate && printBorderHtml(batchTemplate.border, 0, 0, 1, 1)) extras.push('border');
     if (extras.length > 0) {
-      html += '<div style="font-size:12px; color:var(--text-muted);">Each label also gets the template\'s ' + extras.join(' and ') + '.</div>';
+      html += '<div style="font-size:12px; color:var(--text-muted);">Each label also gets the template\'s ' + extras.join(', ').replace(/, ([^,]*)$/, ' and $1') + '.</div>';
     }
     html += '<div class="wf1-batch-preview-scroll">';
     const showCount = Math.min(qty, 5);
@@ -26623,6 +26640,11 @@ function wf1ResolveLabel() {
 // Where the label's look comes from: a style or the full editor first, then the saved label it started from
 function wf1LookSource() {
   return wf1FeSnapshot || (wf1SelectedSavedTextId && getSavedText(wf1SelectedSavedTextId)) || null;
+}
+
+// For print history: the border of a style or the full editor, which saved content doesn't have
+function wf1HistoryBorder(result) {
+  return wf1FeSnapshot && !result.isBatch ? { border: wf1FeSnapshot.border || null } : {};
 }
 
 // Everything on a label besides its text
@@ -26863,22 +26885,15 @@ function buildCombinedPrintHtml(sh, manifest, sheetId) {
     const alignV = item.alignV || 'center';
     const flexAlign = alignV === 'top' ? 'flex-start' : alignV === 'bottom' ? 'flex-end' : alignV === 'spread' ? 'space-between' : 'center';
     const linesHtml = item.lines.map(l => renderPrintLineHtml(l)).join('');
-
-    let borderStyle = '';
-    if (item.border) {
-      const brc = item.border.color || '#000';
-      if (item.border.top) borderStyle += 'border-top:2px solid ' + brc + ';';
-      if (item.border.bottom) borderStyle += 'border-bottom:2px solid ' + brc + ';';
-      if (item.border.left) borderStyle += 'border-left:2px solid ' + brc + ';';
-      if (item.border.right) borderStyle += 'border-right:2px solid ' + brc + ';';
-    }
+    const borderHtml = printBorderHtml(item.border, top, left, spec.labelW, spec.labelH, isRound);
+    if (!isTentCard) html += borderHtml;
 
     if (isTentCard) {
       // Tent card: same on both halves (matches buildSheetPrintHtml)
       html += '<div class="print-label tent-card" style="top:' + top + 'in;left:' + left + 'in;width:' + spec.labelW + 'in;height:' + spec.labelH + 'in;">';
       html += '<div class="fold-line"></div>';
-      html += '<div class="tent-top"><div class="print-text-zone">' + linesHtml + '</div></div>';
-      html += '<div class="tent-bottom"><div class="print-text-zone">' + linesHtml + '</div></div>';
+      html += '<div class="tent-top"><div class="print-text-zone">' + linesHtml + '</div>' + printBorderHtml(item.border, 0, 0, spec.labelW, spec.labelH / 2) + '</div>';
+      html += '<div class="tent-bottom"><div class="print-text-zone">' + linesHtml + '</div>' + printBorderHtml(item.border, 0, 0, spec.labelW, spec.labelH / 2) + '</div>';
       html += '</div>';
     } else if (hasQR && hasGraphics) {
       // Combined graphics + QR layout (matches buildSheetPrintHtml)
@@ -26904,15 +26919,15 @@ function buildCombinedPrintHtml(sh, manifest, sheetId) {
         innerHtml += '<div class="print-qr" style="width:' + qrSize + 'in;height:' + qrSize + 'in;"><img src="' + qrDataURL + '"></div>';
       }
 
-      html += '<div class="print-label" style="top:' + top + 'in;left:' + left + 'in;width:' + spec.labelW + 'in;height:' + spec.labelH + 'in;padding:0.1in 0.15in;flex-direction:row;align-items:center;gap:0.12in;' + borderStyle + '">' + innerHtml + '</div>';
+      html += '<div class="print-label" style="top:' + top + 'in;left:' + left + 'in;width:' + spec.labelW + 'in;height:' + spec.labelH + 'in;padding:0.1in 0.15in;flex-direction:row;align-items:center;gap:0.12in;">' + innerHtml + '</div>';
     } else if (hasQR) {
       // QR code layout (no graphics)
       const qrDataURL = getQRDataURL(item, spec);
       const qrPosition = bc.position || 'right';
-      const qrSize = (spec.labelH * 0.85).toFixed(3);
+      const qrSize = (spec.labelH * (isRound && borderHtml ? 0.7 : 0.85)).toFixed(3); // keep its corners off a round border
 
       if (qrPosition === 'only') {
-        html += '<div class="print-label" style="top:' + top + 'in;left:' + left + 'in;width:' + spec.labelW + 'in;height:' + spec.labelH + 'in;padding:0.05in;justify-content:center;align-items:center;' + borderStyle + '">';
+        html += '<div class="print-label" style="top:' + top + 'in;left:' + left + 'in;width:' + spec.labelW + 'in;height:' + spec.labelH + 'in;padding:0.05in;justify-content:center;align-items:center;">';
         if (qrDataURL) html += '<div class="print-qr" style="width:' + qrSize + 'in;height:' + qrSize + 'in;"><img src="' + qrDataURL + '"></div>';
         html += '</div>';
       } else {
@@ -26924,15 +26939,16 @@ function buildCombinedPrintHtml(sh, manifest, sheetId) {
           innerHtml += '<div class="print-text-zone" style="justify-content:' + flexAlign + ';padding-right:0.08in;">' + linesHtml + '</div>';
           if (qrDataURL) innerHtml += '<div class="print-qr" style="width:' + qrSize + 'in;height:' + qrSize + 'in;"><img src="' + qrDataURL + '"></div>';
         }
-        html += '<div class="print-label print-label-qr" style="top:' + top + 'in;left:' + left + 'in;width:' + spec.labelW + 'in;height:' + spec.labelH + 'in;padding:0.08in 0.12in;flex-direction:row;align-items:stretch;' + borderStyle + '">' + innerHtml + '</div>';
+        html += '<div class="print-label print-label-qr" style="top:' + top + 'in;left:' + left + 'in;width:' + spec.labelW + 'in;height:' + spec.labelH + 'in;padding:0.08in 0.12in;flex-direction:row;align-items:stretch;">' + innerHtml + '</div>';
       }
     } else {
-      // No QR — original graphics + text layout
+      // No QR — original graphics + text layout. A border needs the same room as on ordinary runs.
+      const padding = !borderHtml ? '0.05in' : isRound ? '0.15in' : '0.08in 0.12in';
       let labelClass = 'print-label';
       if (isRound) labelClass += ' round-label';
       else if (hasGraphics) labelClass += ' print-label-gfx';
 
-      html += '<div class="' + labelClass + '" style="top:' + top + 'in;left:' + left + 'in;width:' + spec.labelW + 'in;height:' + spec.labelH + 'in;padding:0.05in;justify-content:' + flexAlign + ';' + borderStyle + '">';
+      html += '<div class="' + labelClass + '" style="top:' + top + 'in;left:' + left + 'in;width:' + spec.labelW + 'in;height:' + spec.labelH + 'in;padding:' + padding + ';justify-content:' + flexAlign + ';">';
 
       if (hasGraphics && item.graphics.left) {
         const size = item.graphics.left.size === 'S' ? 0.3 : item.graphics.left.size === 'L' ? 0.6 : 0.45;
@@ -27202,7 +27218,8 @@ function wf1ConfirmPrint(success) {
         sheetId: result.sheetResults[0].sheetId,
         sheetName: result.sheetResults.map(function(sr) { return sheets[sr.sheetId] ? sheets[sr.sheetId].name : sr.sheetName; }).join(', '),
         lines: result.isBatch ? null : wf1ContentLines,
-        textId: result.isBatch ? null : (wf1SelectedSavedTextId || null)
+        textId: result.isBatch ? null : (wf1SelectedSavedTextId || null),
+        ...wf1HistoryBorder(result)
       });
     } else {
       const sh = sheets[result.sheetId];
@@ -27231,7 +27248,8 @@ function wf1ConfirmPrint(success) {
         sheetId: result.sheetId,
         sheetName: sh ? sh.name : 'Unknown',
         lines: result.isBatch ? null : wf1ContentLines,
-        textId: wf1SelectedSavedTextId || null
+        textId: wf1SelectedSavedTextId || null,
+        ...wf1HistoryBorder(result)
       });
     }
     
@@ -27382,6 +27400,7 @@ function wf1LinkContent() {
       alignV: 'center',
       type: 'text',
       graphics: null,
+      border: labelStyleOf(wf1LookSource()).border,
       createdAt: Date.now()
     };
     savedTexts.push(newText);
@@ -27902,6 +27921,7 @@ function wf2SelectItem(id, type) {
         sheetId: entry.sheetId || null,
         labelType: entry.labelType || '5160',
         lines: lines,
+        ...('border' in entry ? { border: entry.border } : {}),
         lastQty: entry.count || 1,
         textName: entry.textName || 'Labels'
       };
@@ -28301,6 +28321,7 @@ function wf2RenderPreview() {
       alignV = savedText.alignV || 'center';
     }
   }
+  if (wf2SelectedItem && 'border' in wf2SelectedItem) border = wf2SelectedItem.border;
   
   // Use unified label preview with full chrome (graphics, border, barcode, alignV)
   if (lines && lines.length > 0) {
@@ -28339,7 +28360,8 @@ function wf2ExecutePrint() {
   
   // Use the saved label if there is one, for its picture, border and QR code
   const savedText = wf2SelectedItem && wf2SelectedItem.textId ? getSavedText(wf2SelectedItem.textId) : null;
-  const label = { lines: savedText ? deserializeLines(savedText.text) : wf2ContentLines, ...labelStyleOf(savedText) };
+  const label = { lines: wf2ContentLines, ...labelStyleOf(savedText) }; // the same text the preview shows
+  if (wf2SelectedItem && 'border' in wf2SelectedItem) label.border = wf2SelectedItem.border;
   const printManifest = positions.map(function(idx) { return { idx: idx, ...label }; });
   
   // Use the canonical buildSheetPrintHtml (same as sheets tab print button)
@@ -28414,7 +28436,8 @@ function wf2ConfirmPrint(success) {
       sheetId: result.sheetId,
       sheetName: sh ? sh.name : 'Unknown',
       lines: wf2ContentLines,
-      textId: wf2SelectedItem ? wf2SelectedItem.textId : null
+      textId: wf2SelectedItem ? wf2SelectedItem.textId : null,
+      ...(wf2SelectedItem && 'border' in wf2SelectedItem ? { border: wf2SelectedItem.border } : {})
     });
     
     wf2ShowPostPrintOptions();
@@ -29652,7 +29675,7 @@ function safeLoad(key, defaultValue) {
 
 function exportAllData() {
   const data = {
-    version: '3.31.0-test',
+    version: '3.32.0-test',
     exportedAt: new Date().toISOString(),
     settings: settings,
     sheets: sheets,
@@ -29946,7 +29969,7 @@ function init() {
   
   // Log stats for debugging
   const stats = getDataStats();
-  console.log('LabelKeeper v3.31.0-test initialized', stats);
+  console.log('LabelKeeper v3.32.0-test initialized', stats);
 }
 
 // ========== PRINT CARD AUTH HELPERS (must be global — called from onAuthStateChanged) ==========
