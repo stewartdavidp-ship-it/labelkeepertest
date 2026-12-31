@@ -7,7 +7,7 @@
 <meta http-equiv="Pragma" content="no-cache">
 <meta http-equiv="Expires" content="0">
 <meta name="gs-app-id" content="labelkeeper">
-<meta name="version" content="3.33.1-test">
+<meta name="version" content="3.34.0-test">
 
 <!-- App Meta Tags -->
 <meta name="description" content="Print labels without wasting a single position. Track which spots on your label sheets have been used.">
@@ -7429,7 +7429,7 @@ body.dark-mode .wf1-narrowed-option.suggested::after {
   <header class="app-header">
     <div class="app-title">
       🏷️ LabelKeeper
-      <span class="version">v3.33.1-test</span>
+      <span class="version">v3.34.0-test</span>
     </div>
     <div class="header-actions">
       <div id="lkAuthUI"></div>
@@ -7597,7 +7597,7 @@ body.dark-mode .wf1-narrowed-option.suggested::after {
         </button>
         <label class="settings-action-btn">
           <span>📥</span> Import Backup
-          <input type="file" accept=".json" style="display:none;" onchange="importData(this.files[0])">
+          <input type="file" accept=".json" style="display:none;" onchange="importData(this.files[0]); this.value = '';">
         </label>
       </div>
       
@@ -8952,7 +8952,7 @@ Examples:
     <div class="welcome-header">
       <div class="welcome-icon">🏷️</div>
       <div class="welcome-title">Welcome to LabelKeeper</div>
-      <div class="welcome-version">v3.33.1-test</div>
+      <div class="welcome-version">v3.34.0-test</div>
     </div>
     <div class="welcome-body">
       <div class="welcome-tagline">
@@ -9715,7 +9715,20 @@ function keepPutBackItems(kind) {
 
 function wasDeleted(kind, id, item) {
   const deletedAt = deletedItems[kind][id] || 0;
-  return deletedAt > 0 && deletedAt >= (item.updatedAt || 0);
+  return deletedAt > 0 && deletedAt >= Math.max(item.updatedAt || 0, item.restoredAt || 0);
+}
+
+// Something from a backup keeps its own date, so a newer copy in the account still wins.
+// restoredAt says it was put back on purpose, so an earlier deletion no longer applies.
+// Call when the item is complete, just before saving.
+function noteRestored(kind, ids) {
+  const items = trackedItems(kind);
+  lastSaved[kind] = lastSaved[kind] || new Map();
+  for (const id of ids) {
+    if (!items[id]) continue;
+    items[id].restoredAt = Date.now();
+    lastSaved[kind].set(id, JSON.stringify(items[id]));
+  }
 }
 
 // Combine two { id: item } maps. pickBoth decides when both sides have the item.
@@ -9723,7 +9736,10 @@ function mergeById(kind, local, cloud, pickBoth) {
   const merged = {};
   for (const id of new Set([...Object.keys(cloud), ...Object.keys(local)])) {
     const mine = local[id], theirs = cloud[id];
-    const item = mine && theirs ? pickBoth(mine, theirs) : (mine || theirs);
+    let item = mine && theirs ? pickBoth(mine, theirs) : (mine || theirs);
+    // Put back from a backup on one device: that holds for the other's copy too
+    const restoredAt = Math.max((mine && mine.restoredAt) || 0, (theirs && theirs.restoredAt) || 0);
+    if (item && restoredAt > (item.restoredAt || 0)) item = { ...item, restoredAt };
     if (item && !wasDeleted(kind, id, item)) merged[id] = item;
   }
   return merged;
@@ -9806,7 +9822,9 @@ const CLOUD_MERGE = {
   printHistory: (local, cloud) => mergeRecords(local, cloud, e => e.id || JSON.stringify(e))
     .filter(e => (e.timestamp || 0) > (deletedItems.printHistoryClearedAt || 0) || (e.restoredAt || 0) >= (deletedItems.printHistoryClearedAt || Infinity))
     .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0)).slice(0, 100),
-  jobHistory: (local, cloud) => mergeRecords(local, cloud, e => e.id || JSON.stringify(e))
+  // A job can end twice, if it is restored in between: finished beats cancelled, then the latest counts
+  jobHistory: (local, cloud) => mergeRecords([...asList(cloud), ...asList(local)].sort((a, b) =>
+    (a.status === 'completed') - (b.status === 'completed') || (a.cancelledAt || 0) - (b.cancelledAt || 0)), [], e => e.id || JSON.stringify(e))
     .sort((a, b) => (b.completedAt || b.cancelledAt || 0) - (a.completedAt || a.cancelledAt || 0)).slice(0, 50),
   customTokens: (local, cloud) => mergeRecords(local, cloud, t => typeof t === 'string' ? t : JSON.stringify(t)),
   savedLists: (local, cloud) => mergeRecords(local, cloud, l => l.id || JSON.stringify(l)),
@@ -10061,11 +10079,20 @@ async function loadFromCloud() {
 // Only one batch job can be active. The same job on two devices keeps every printed row;
 // a finished job stays finished; otherwise the newer job is the one to show.
 function mergeActiveJob(mine, theirs) {
-  const open = job => job && !jobHistory.some(h => h.id === job.id) ? job : null;
+  // Cancelled, then restored from a backup: open again
+  const ended = (h, job) => h.id === job.id && (h.status !== 'cancelled' || (h.cancelledAt || 0) >= (job.restoredAt || 0));
+  const open = job => job && !jobHistory.some(h => ended(h, job)) ? normalizeJob(job) : null;
+  if (mine && theirs && mine.id === theirs.id) {
+    // Join first: a page that still shows the job from before it was restored may have printed more of it
+    return open({
+      ...theirs,
+      restoredAt: Math.max(mine.restoredAt || 0, theirs.restoredAt || 0),
+      printedRowIndices: [...new Set([...asList(mine.printedRowIndices), ...asList(theirs.printedRowIndices)])]
+    });
+  }
   mine = open(mine); theirs = open(theirs);
-  if (!mine || !theirs) return normalizeJob(mine || theirs);
-  if (mine.id !== theirs.id) return normalizeJob((mine.createdAt || 0) > (theirs.createdAt || 0) ? mine : theirs);
-  return normalizeJob({ ...theirs, printedRowIndices: [...new Set([...asList(mine.printedRowIndices), ...asList(theirs.printedRowIndices)])] });
+  if (!mine || !theirs) return mine || theirs;
+  return (mine.createdAt || 0) > (theirs.createdAt || 0) ? mine : theirs;
 }
 
 // Firebase drops empty lists and blank rows, so put them back. Rows are looked up by number.
@@ -10174,6 +10201,7 @@ let settings = {
   storeId: null,           // Unique ID for this device/browser combo
   quickActionsCount: 5     // Number of quick actions to show on home (0-10) — T11
 };
+const DEFAULT_SETTINGS = { ...settings };
 
 let sheets = {};
 let activeSheetId = null;
@@ -14580,7 +14608,7 @@ function cloneSavedText(id, newName) {
 
 function exportAllDataJSON() {
   const data = {
-    version: '3.33.1-test',
+    version: '3.34.0-test',
     exportedAt: new Date().toISOString(),
     sheets,
     savedTexts,
@@ -29262,11 +29290,12 @@ async function cancelJob() {
     cancelledAt: Date.now(),
     createdAt: activeJob.createdAt
   };
+  // Delete all job sheets, putting back the ones taken from stock and never printed on
+  const unused = activeJob.sheetIds.filter(id => sheets[id] && sheets[id].fromStock && sheets[id].printed.length === 0);
+  historyEntry.backToStock = inventory[activeJob.labelType] ? unused.length : 0; // restoring the job takes them out again
   jobHistory.unshift(historyEntry);
   saveJobHistory();
 
-  // Delete all job sheets, putting back the ones taken from stock and never printed on
-  const unused = activeJob.sheetIds.filter(id => sheets[id] && sheets[id].fromStock && sheets[id].printed.length === 0);
   if (unused.length > 0) adjustInventory(activeJob.labelType, unused.length);
   activeJob.sheetIds.forEach(id => { delete sheets[id]; });
 
@@ -29719,7 +29748,7 @@ function safeLoad(key, defaultValue) {
 
 function exportAllData() {
   const data = {
-    version: '3.33.1-test',
+    version: '3.34.0-test',
     exportedAt: new Date().toISOString(),
     settings: settings,
     sheets: sheets,
@@ -29729,6 +29758,9 @@ function exportAllData() {
     inventoryHistory: inventoryHistory,
     printHistory: printHistory,
     customTokens: customTokens,
+    savedLists: window.savedLists,
+    activeJob: activeJob,
+    jobHistory: jobHistory,
     learningData: learningData  // Phase 4
   };
   
@@ -29763,8 +29795,10 @@ function importData(file) {
       }
       
       // Confirm import
+      const { leftOut } = jobFromBackup(data);
       showConfirm(
-        'Import will merge with existing data. Continue?',
+        'This adds what is in the backup to what you have now. Anything already here stays as it is, including settings you have changed.' +
+          (leftOut ? '\n\n' + leftOut : ''),
         'Import Data',
         'Import',
         false,
@@ -29781,38 +29815,148 @@ function importData(file) {
   reader.readAsText(file);
 }
 
+// The print job to bring in from a backup, if any, or why it is left out
+function jobFromBackup(data) {
+  const job = data.activeJob;
+  if (activeJob && asList(data.jobHistory).some(h => h.id === activeJob.id && h.status === 'completed')) {
+    return { leftOut: 'According to this backup, your open print job "' + activeJob.name + '" was already finished. It stays open here, so check which labels you have before you print the rest.' };
+  }
+  const isId = id => typeof id === 'string' && /^[\w-]+$/.test(id);
+  if (!job || !isId(job.id) || !Object.hasOwn(LABEL_TYPES, job.labelType) || !asList(job.sheetIds).every(isId)) {
+    const lost = Object.entries(data.sheets || {}).some(([id, sh]) => sh.jobId && !sheets[id] && !(activeJob && sh.jobId === activeJob.id));
+    return lost ? { leftOut: 'The print job in this backup is left out. It was made by an older LabelKeeper, which did not save the job\'s list.' } : {};
+  }
+  if (activeJob && activeJob.id === job.id) return { job: normalizeJob(job) };
+  if (activeJob) return { leftOut: 'The print job "' + job.name + '" in this backup is left out, because you have another job open. To bring it in, finish or cancel that job, then import this backup again.' };
+  if (jobHistory.some(h => h.id === job.id && h.status !== 'cancelled')) return { leftOut: 'The print job "' + job.name + '" in this backup is left out, because it is already finished.' };
+  return { job: { ...normalizeJob(job), restoredAt: Date.now() } };
+}
+
+// A backup is a file anyone could have edited. These values go into the page as they are.
+function cleanLabelValues(value) {
+  if (!value || typeof value !== 'object') return;
+  for (const [key, v] of Object.entries(value)) {
+    if (key === 'align') value[key] = ['left', 'center', 'right'].includes(v) ? v : 'left';
+    else if (key === 'fontSize') value[key] = Number(v) || 11;
+    else if (key === 'labelType' && v && !/^[\w-]+$/.test(v)) delete value[key];
+    else if (/^id$|Id$/.test(key) && typeof v === 'string') value[key] = v.replace(/['"<>&\\]/g, '');
+    else cleanLabelValues(v);
+  }
+}
+
+// Add what was learned about choices this browser knows nothing about yet
+function addLearnedChoices(from) {
+  if (!learningData) loadLearningData();
+  const parts = ['corrections', 'acceptances', 'preferences'];
+  const isObject = v => !!v && typeof v === 'object';
+  const known = new Set([...Object.keys(learningData.corrections), ...Object.keys(learningData.acceptances)]);
+  for (const part of parts) {
+    for (const [element, value] of Object.entries(isObject(from[part]) ? from[part] : {})) {
+      if (!known.has(element) && isObject(value)) learningData[part][element] = value;
+    }
+  }
+  const total = part => Object.values(learningData[part]).flatMap(choices => Object.values(choices))
+    .reduce((sum, choice) => sum + (Number(choice && choice.count) || 0), 0);
+  learningData.stats.totalCorrections = total('corrections');
+  learningData.stats.totalAcceptances = total('acceptances');
+  saveLearningData();
+}
+
+// Take over the backup's settings, except those changed here
+function addSettings(from) {
+  const systemIsDark = !!window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+  for (const [key, standard] of Object.entries(DEFAULT_SETTINGS)) {
+    const value = from[key];
+    if (LOCAL_ONLY_SETTINGS.includes(key) || typeof value !== typeof standard) continue;
+    if (key === 'lastLabelType' && !Object.hasOwn(LABEL_TYPES, value)) continue;
+    if (settings[key] === (key === 'darkMode' ? systemIsDark : standard)) settings[key] = value;
+  }
+  saveSettings();
+  applyTheme();
+}
+
 function performImport(data) {
   try {
+    const records = list => asList(list).filter(r => typeof r === 'object');
+    [data.sheets, data.savedTexts, data.savedLists, data.printHistory, data.jobHistory].forEach(cleanLabelValues);
+    const { job } = jobFromBackup(data);
+    const isNewJob = job && !activeJob;
+    const cancelled = isNewJob && jobHistory.find(h => h.id === job.id);
+    
     // Merge sheets
     if (data.sheets) {
+      const added = [];
       for (const [id, sheet] of Object.entries(data.sheets)) {
-        if (!sheets[id]) {
-          sheets[id] = sheet;
-        }
+        if (sheets[id]) continue;
+        // A job's sheets are of no use without the job
+        if (sheet.jobId && sheet.jobId !== ((job || activeJob || {}).id)) continue;
+        sheets[id] = sheet;
+        added.push(id);
+      }
+      normalizeSheets();
+      noteRestored('sheets', added);
+      if (!sheets[activeSheetId]) activeSheetId = sheets[data.activeSheetId] ? data.activeSheetId : Object.keys(sheets)[0] || null;
+      saveSheets();
+    }
+    
+    if (data.jobHistory) {
+      // The job that is open here stays open
+      const others = records(data.jobHistory).filter(h => !activeJob || h.id !== activeJob.id);
+      jobHistory = CLOUD_MERGE.jobHistory(jobHistory, others);
+      saveJobHistory();
+    }
+    if (job) {
+      // Rows printed according to either copy count as printed
+      const rows = new Set([...(isNewJob ? [] : activeJob.printedRowIndices), ...job.printedRowIndices]);
+      activeJob = { ...(isNewJob ? job : activeJob), printedRowIndices: [...rows] };
+      for (const sh of activeJob.sheetIds.map(id => sheets[id])) {
+        if (!sh || sh.jobId !== job.id) continue;
+        const spots = [...rows].filter(r => r >= sh.jobRowStart && r < sh.jobRowEnd).map(r => r - sh.jobRowStart);
+        spots.filter(i => !sh.printed.includes(i)).forEach(i => sh.printed.push(i));
       }
       saveSheets();
+      saveActiveJob();
     }
     
     // Merge saved texts (by ID to avoid duplicates)
     if (data.savedTexts) {
       const existingIds = new Set(savedTexts.map(t => t.id));
-      for (const text of data.savedTexts) {
-        if (!existingIds.has(text.id)) {
-          savedTexts.push(text);
-        }
-      }
+      const added = data.savedTexts.filter(text => !existingIds.has(text.id));
+      savedTexts.push(...added);
+      noteRestored('texts', added.map(text => text.id));
       saveSavedTexts();
     }
     
     // Merge inventory
     if (data.inventory) {
-      for (const [type, inv] of Object.entries(data.inventory)) {
-        if (!inventory[type]) {
-          inventory[type] = inv;
-        }
-      }
+      const added = Object.keys(data.inventory).filter(type => !inventory[type]);
+      added.forEach(type => { inventory[type] = data.inventory[type]; });
+      noteRestored('inventory', added);
       saveInventory();
     }
+    
+    // Cancelling the job put its unprinted sheets back in stock, so take them out again
+    if (cancelled && inventory[job.labelType]) {
+      const unprinted = job.sheetIds.map(id => sheets[id]).filter(sh => sh && sh.fromStock && sh.printed.length === 0);
+      const taken = Math.min(cancelled.backToStock ?? unprinted.length, unprinted.length, inventory[job.labelType].stock || 0);
+      unprinted.slice(taken).forEach(sh => { delete sh.fromStock; });
+      saveSheets();
+      if (taken > 0) adjustInventory(job.labelType, -taken);
+    }
+    
+    if (data.savedLists) {
+      window.savedLists = CLOUD_MERGE.savedLists(window.savedLists, records(data.savedLists));
+      saveSavedLists();
+    }
+    
+    if (data.customTokens) {
+      const names = asList(data.customTokens).filter(name => typeof name === 'string' && /^[a-z][a-z0-9_]*$/.test(name));
+      customTokens = [...new Set([...customTokens, ...names])];
+      saveCustomTokens();
+    }
+    
+    if (data.learningData) addLearnedChoices(data.learningData);
+    if (data.settings) addSettings(data.settings);
     
     // Merge print history
     if (data.printHistory) {
@@ -29841,6 +29985,8 @@ function performImport(data) {
     
     showToast('Data imported successfully', 'success');
     renderCurrentTab();
+    renderQuickActions();
+    if (document.getElementById('settingsModal').classList.contains('visible')) openSettings(); // show the new values
   } catch (err) {
     console.error('Import error:', err);
     showToast('Failed to import data', 'error');
@@ -30013,7 +30159,7 @@ function init() {
   
   // Log stats for debugging
   const stats = getDataStats();
-  console.log('LabelKeeper v3.33.1-test initialized', stats);
+  console.log('LabelKeeper v3.34.0-test initialized', stats);
 }
 
 // ========== PRINT CARD AUTH HELPERS (must be global — called from onAuthStateChanged) ==========
