@@ -7,7 +7,7 @@
 <meta http-equiv="Pragma" content="no-cache">
 <meta http-equiv="Expires" content="0">
 <meta name="gs-app-id" content="labelkeeper">
-<meta name="version" content="3.35.0-test">
+<meta name="version" content="3.36.0-test">
 
 <!-- App Meta Tags -->
 <meta name="description" content="Print labels without wasting a single position. Track which spots on your label sheets have been used.">
@@ -7429,7 +7429,7 @@ body.dark-mode .wf1-narrowed-option.suggested::after {
   <header class="app-header">
     <div class="app-title">
       🏷️ LabelKeeper
-      <span class="version">v3.35.0-test</span>
+      <span class="version">v3.36.0-test</span>
     </div>
     <div class="header-actions">
       <div id="lkAuthUI"></div>
@@ -8952,7 +8952,7 @@ Examples:
     <div class="welcome-header">
       <div class="welcome-icon">🏷️</div>
       <div class="welcome-title">Welcome to LabelKeeper</div>
-      <div class="welcome-version">v3.35.0-test</div>
+      <div class="welcome-version">v3.36.0-test</div>
     </div>
     <div class="welcome-body">
       <div class="welcome-tagline">
@@ -10196,7 +10196,7 @@ let settings = {
   printOffsetLeft: 0,      // Manual offset - inches to shift print horizontally  
   safariPrintOffset: 0.5,  // Safari auto-compensation (adjustable) - DEPRECATED
   safariVScale: 1.0,      // Safari vertical compression ratio (0.90-1.0) — default 1.0; only reduce if actual prints are misaligned
-  showLabelBoundaries: false, // Debug: show label boundary rectangles on print
+  printOutlines: false,    // Gray label outlines for alignment testing. Replaces showLabelBoundaries, which product cards used to leave on
   deviceRole: 'primary',   // 'primary' or 'satellite' - controls sync behavior
   storeId: null,           // Unique ID for this device/browser combo
   quickActionsCount: 5     // Number of quick actions to show on home (0-10) — T11
@@ -14608,7 +14608,7 @@ function cloneSavedText(id, newName) {
 
 function exportAllDataJSON() {
   const data = {
-    version: '3.35.0-test',
+    version: '3.36.0-test',
     exportedAt: new Date().toISOString(),
     sheets,
     savedTexts,
@@ -14798,7 +14798,7 @@ function openSettings() {
   // Update label boundaries toggle
   const boundariesToggle = document.getElementById('labelBoundariesToggle');
   if (boundariesToggle) {
-    boundariesToggle.classList.toggle('active', settings.showLabelBoundaries);
+    boundariesToggle.classList.toggle('active', settings.printOutlines);
   }
   
   // Update AI key status
@@ -14814,13 +14814,13 @@ function openSettings() {
 }
 
 function toggleLabelBoundaries() {
-  settings.showLabelBoundaries = !settings.showLabelBoundaries;
+  settings.printOutlines = !settings.printOutlines;
   const toggle = document.getElementById('labelBoundariesToggle');
   if (toggle) {
-    toggle.classList.toggle('active', settings.showLabelBoundaries);
+    toggle.classList.toggle('active', settings.printOutlines);
   }
   saveSettings();
-  showToast(settings.showLabelBoundaries ? 'Label boundaries enabled' : 'Label boundaries disabled', 'success');
+  showToast(settings.printOutlines ? 'Label boundaries enabled' : 'Label boundaries disabled', 'success');
 }
 
 function updatePrintOffset() {
@@ -14880,7 +14880,7 @@ function resetAdvancedSettings() {
   settings.safariVScale = 1.0;
   settings.printOffsetTop = 0;
   settings.printOffsetLeft = 0;
-  settings.showLabelBoundaries = false;
+  settings.printOutlines = false;
   
   // Update the toggle
   document.getElementById('labelBoundariesToggle').classList.remove('active');
@@ -21762,7 +21762,7 @@ function paperOf(spec) {
   return spec.category === 'shipping' ? { w: 4, h: 6, css: '4in 6in' } : { w: 8.5, h: 11, css: 'letter' };
 }
 
-function buildSheetPrintHtml(sh, manifest) {
+function buildSheetPrintHtml(sh, manifest, outlines = settings.printOutlines) {
   const spec = LABEL_TYPES[sh.labelType];
   const lps = spec.cols * spec.rows;
   const isTentCard = spec.category === 'tent';
@@ -21813,7 +21813,7 @@ function buildSheetPrintHtml(sh, manifest) {
     html += '.tent-top .print-text-zone, .tent-bottom .print-text-zone { justify-content:center; }';
   }
   // Label boundary debugging rectangles
-  if (settings.showLabelBoundaries) {
+  if (outlines) {
     html += '.label-boundary { position:absolute; border:1px solid #ccc; box-sizing:border-box; pointer-events:none; }';
     if (isRound) {
       html += '.label-boundary { border-radius:50%; }';
@@ -21842,7 +21842,7 @@ function buildSheetPrintHtml(sh, manifest) {
     const safariVScale = isSafari ? (settings.safariVScale ?? 1.0) : 1.0;
     
     // Draw label boundaries for ALL positions if enabled (for alignment testing)
-    if (settings.showLabelBoundaries) {
+    if (outlines) {
       for (let idx = 0; idx < lps; idx++) {
         const row = Math.floor(idx / spec.cols);
         const col = idx % spec.cols;
@@ -22468,6 +22468,7 @@ let wf1BatchContent = [];
 let wf1InvAddVisible = false;
 
 // Full Editor round-trip snapshot — preserves rich styles (bold, color, graphics, etc.)
+let wf1Outlines = false; // Gray outlines on this job only (product cards)
 let wf1FeSnapshot = null; // { lines: [...], graphics: {...}, alignV: '...', border: {...} }
 
 // Style template applied in WF1 simple editor
@@ -23464,6 +23465,7 @@ function wf1Start() {
   wf1_aiActive = false;
   wf1_fullEditorActive = false;
   wf1FeSnapshot = null;
+  wf1Outlines = false;
   wf1StyleTemplateId = null;
   wf1LineAligns = ['left', 'left', 'left', 'left'];
   wf1LineSizes = [11, 11, 11, 11];
@@ -27056,7 +27058,7 @@ function wf1ExecuteIndividualPrint() {
   const printManifest = positions.map(function(idx) { return { idx: idx, ...label }; });
   
   // Use the canonical buildSheetPrintHtml (same as sheets tab print button)
-  printHtmlInFrame(buildSheetPrintHtml(sh, printManifest));
+  printHtmlInFrame(buildSheetPrintHtml(sh, printManifest, wf1Outlines || settings.printOutlines));
 
   // Store for post-print
   wf1PrintResult = { sheetId, positions, isNewSheet, totalLabels: positions.length };
@@ -27091,7 +27093,7 @@ function wf1ExecuteBatchPrint() {
   const printManifest = positions.map(function(idx, i) { return { idx: idx, ...labels[i] }; });
   
   // Use canonical buildSheetPrintHtml — gets graphics, styles, Safari compression, borders
-  printHtmlInFrame(buildSheetPrintHtml(sh, printManifest));
+  printHtmlInFrame(buildSheetPrintHtml(sh, printManifest, wf1Outlines || settings.printOutlines));
   
   wf1PrintResult = { sheetId, positions, isNewSheet, totalLabels: positions.length, isBatch: true };
   
@@ -27131,7 +27133,7 @@ function wf1ExecuteMultiSheetPrint() {
     const sh = sheets[sheetId];
     const positions = wf1FindNextPositions(sh, spec, Math.min(step.count, labels.length - labelIdx), wf1Orientation);
     const manifest = positions.map(function(idx) { return { idx: idx, ...labels[labelIdx++] }; });
-    const sheetHtml = buildSheetPrintHtml(sh, manifest);
+    const sheetHtml = buildSheetPrintHtml(sh, manifest, wf1Outlines || settings.printOutlines);
     
     if (!fullHtml) {
       fullHtml = sheetHtml; // first sheet gets the full document
@@ -29748,7 +29750,7 @@ function safeLoad(key, defaultValue) {
 
 function exportAllData() {
   const data = {
-    version: '3.35.0-test',
+    version: '3.36.0-test',
     exportedAt: new Date().toISOString(),
     settings: settings,
     sheets: sheets,
@@ -30159,7 +30161,7 @@ function init() {
   
   // Log stats for debugging
   const stats = getDataStats();
-  console.log('LabelKeeper v3.35.0-test initialized', stats);
+  console.log('LabelKeeper v3.36.0-test initialized', stats);
 }
 
 // ========== PRINT CARD AUTH HELPERS (must be global — called from onAuthStateChanged) ==========
@@ -30379,9 +30381,9 @@ async function processPrintCardSession(sessionId) {
 
     // Same rendering logic as legacy printCard
     settings.lastLabelType = '5371';
-    settings.showLabelBoundaries = true;
     saveSettings();
     wf1Start();
+    wf1Outlines = true;
 
     setTimeout(function() {
       var cardLines = [
@@ -30516,13 +30518,13 @@ function handleUrlDeepLink(params) {
     // Clear the payload immediately (one-time use)
     localStorage.removeItem('lk_printCard');
 
-    // Set label type to business card + enable boundaries for design review
+    // Set label type to business card
     settings.lastLabelType = '5371';
-    settings.showLabelBoundaries = true;
     saveSettings();
 
     // Start WF1 to reset state and show the wizard container
     wf1Start();
+    wf1Outlines = true; // for design review
 
     // Skip all wizard steps — jump directly to print preview (Step 7)
     setTimeout(function() {
