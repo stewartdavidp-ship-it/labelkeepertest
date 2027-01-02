@@ -7,7 +7,7 @@
 <meta http-equiv="Pragma" content="no-cache">
 <meta http-equiv="Expires" content="0">
 <meta name="gs-app-id" content="labelkeeper">
-<meta name="version" content="3.34.0-test">
+<meta name="version" content="3.35.0-test">
 
 <!-- App Meta Tags -->
 <meta name="description" content="Print labels without wasting a single position. Track which spots on your label sheets have been used.">
@@ -7429,7 +7429,7 @@ body.dark-mode .wf1-narrowed-option.suggested::after {
   <header class="app-header">
     <div class="app-title">
       🏷️ LabelKeeper
-      <span class="version">v3.34.0-test</span>
+      <span class="version">v3.35.0-test</span>
     </div>
     <div class="header-actions">
       <div id="lkAuthUI"></div>
@@ -8952,7 +8952,7 @@ Examples:
     <div class="welcome-header">
       <div class="welcome-icon">🏷️</div>
       <div class="welcome-title">Welcome to LabelKeeper</div>
-      <div class="welcome-version">v3.34.0-test</div>
+      <div class="welcome-version">v3.35.0-test</div>
     </div>
     <div class="welcome-body">
       <div class="welcome-tagline">
@@ -14608,7 +14608,7 @@ function cloneSavedText(id, newName) {
 
 function exportAllDataJSON() {
   const data = {
-    version: '3.34.0-test',
+    version: '3.35.0-test',
     exportedAt: new Date().toISOString(),
     sheets,
     savedTexts,
@@ -21757,6 +21757,11 @@ function printBorderHtml(border, top, left, width, height, isRound) {
     sides.map(function(side) { return 'border-' + side + ':2px solid ' + color + ';'; }).join('') + '"></div>';
 }
 
+// The paper a label type is printed on: letter sheets, or the 4×6 label itself
+function paperOf(spec) {
+  return spec.category === 'shipping' ? { w: 4, h: 6, css: '4in 6in' } : { w: 8.5, h: 11, css: 'letter' };
+}
+
 function buildSheetPrintHtml(sh, manifest) {
   const spec = LABEL_TYPES[sh.labelType];
   const lps = spec.cols * spec.rows;
@@ -21764,10 +21769,11 @@ function buildSheetPrintHtml(sh, manifest) {
   const isRound = spec.category === 'round';
 
   // Build CSS
+  const paper = paperOf(spec);
   let html = '<!DOCTYPE html><html><head><style>';
-  html += '@page { size: letter; margin: 0; }';
+  html += '@page { size: ' + paper.css + '; margin: 0; }';
   html += 'html, body { margin: 0; padding: 0; }';
-  html += '.print-sheet { width: 8.5in; height: 11in; margin: 0; padding: 0; position: relative; box-sizing: border-box; }';
+  html += '.print-sheet { width: ' + paper.w + 'in; height: ' + paper.h + 'in; margin: 0; padding: 0; position: relative; box-sizing: border-box; }';
   html += '.print-label { position:absolute; overflow:hidden; font-family:Arial,sans-serif; line-height:1.3; color:#000; display:flex; flex-direction:column; box-sizing:border-box; }';
   html += '.print-label-gfx { flex-direction:row; align-items:stretch; }';
   html += '.print-graphic { flex-shrink:0; display:flex; align-items:center; justify-content:center; overflow:hidden; }';
@@ -21789,6 +21795,8 @@ function buildSheetPrintHtml(sh, manifest) {
   html += '.print-line.fill-line { display:flex; align-items:flex-end; gap:3px; }';
   html += '.print-line.fill-line .fill-label { white-space:nowrap; flex-shrink:0; }';
   html += '.print-line.fill-line .fill-rule { flex:1; border-bottom:1px solid #000; min-width:0.25in; margin-bottom:1px; }';
+  // Moved by the print offset, a label as big as its paper would run onto a second one
+  if (spec.category === 'shipping') html += '.print-sheet { overflow: hidden; }';
   // Round label styling
   if (isRound) {
     html += '.print-label.round-label { border-radius:50%; justify-content:center; align-items:center; text-align:center; }';
@@ -26618,7 +26626,30 @@ function wf1RenderPreview() {
 
 // ---- PRINT EXECUTION ----
 
-// Print a page of HTML through a hidden frame, once its pictures and QR codes are ready.
+// Load the special fonts a print page uses. Resolves to false if one of them didn't load.
+async function loadPrintFonts(doc) {
+  const styled = Array.from(doc.querySelectorAll('[style*="font-family"]'));
+  const source = document.querySelector('link[href*="fonts.googleapis.com"]');
+  if (styled.length === 0 || !source) return true;
+  const link = doc.createElement('link');
+  link.rel = 'stylesheet';
+  link.href = source.href;
+  const listed = new Promise(function(resolve) { link.onload = function() { resolve(true); }; link.onerror = function() { resolve(false); }; });
+  doc.head.appendChild(link);
+  if (!await listed) return false;
+  try {
+    await Promise.all(styled.map(function(el) {
+      const look = doc.defaultView.getComputedStyle(el);
+      const font = look.fontFamily.split(',')[0]; // without the substitutes
+      return doc.fonts.load(look.fontStyle + ' ' + look.fontWeight + ' 16px ' + font, el.textContent);
+    }));
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+// Print a page of HTML through a hidden frame, once its fonts, pictures and QR codes are ready.
 function printHtmlInFrame(printHtml) {
   const iframe = document.createElement('iframe');
   iframe.style.cssText = 'position:fixed;top:0;left:0;width:0;height:0;border:none;visibility:hidden;';
@@ -26628,20 +26659,23 @@ function printHtmlInFrame(printHtml) {
   iframeDoc.write(printHtml);
   iframeDoc.close();
   
+  const hasFonts = iframeDoc.querySelector('[style*="font-family"]');
+  let fontsReady = !hasFonts;
   let printed = false;
   function printNow() {
     if (printed) return;
     printed = true;
+    if (!fontsReady) showToast("A font on this label couldn't be loaded, so a similar one is printed. Check your internet connection.", 'warning');
     iframe.contentWindow.focus();
     iframe.contentWindow.print();
     setTimeout(function() { document.body.removeChild(iframe); }, 1000);
   }
-  let waiting = Array.from(iframeDoc.querySelectorAll('img')).filter(function(img) { return !img.complete; });
-  if (waiting.length === 0) {
+  const waiting = Array.from(iframeDoc.querySelectorAll('img')).filter(function(img) { return !img.complete; });
+  let pending = waiting.length + (hasFonts ? 1 : 0);
+  if (pending === 0) {
     printNow();
     return;
   }
-  let pending = waiting.length;
   function onReady() {
     pending--;
     if (pending === 0) printNow();
@@ -26650,7 +26684,8 @@ function printHtmlInFrame(printHtml) {
     img.addEventListener('load', onReady);
     img.addEventListener('error', onReady);
   });
-  // Don't wait more than 3 seconds for pictures
+  if (hasFonts) loadPrintFonts(iframeDoc).then(function(ok) { fontsReady = ok; onReady(); });
+  // Don't wait more than 3 seconds
   setTimeout(printNow, 3000);
 }
 
@@ -26781,46 +26816,7 @@ function wf1ExecuteCombinedPrint(sheetId, isNewSheet) {
   // Build combined HTML: labels page + ID label page
   const printHtml = buildCombinedPrintHtml(sh, printManifest, sheetId);
   
-  // Print via iframe
-  const iframe = document.createElement('iframe');
-  iframe.style.cssText = 'position:fixed;top:0;left:0;width:0;height:0;border:none;visibility:hidden;';
-  document.body.appendChild(iframe);
-  const iframeDoc = iframe.contentDocument || iframe.contentWindow.document;
-  iframeDoc.open();
-  iframeDoc.write(printHtml);
-  iframeDoc.close();
-
-  // Wait for images to load before printing (QR data URLs and product images need to decode)
-  function triggerCombinedPrint() {
-    iframe.contentWindow.focus();
-    iframe.contentWindow.print();
-    setTimeout(function() { document.body.removeChild(iframe); }, 1000);
-  }
-  var combImages = iframeDoc.querySelectorAll('img');
-  var combPending = Array.from(combImages).filter(function(img) { return !img.complete; });
-  if (combPending.length > 0) {
-    var combLoaded = 0;
-    var combFired = false;
-    var onCombImgReady = function() {
-      combLoaded++;
-      if (combLoaded >= combPending.length && !combFired) {
-        combFired = true;
-        triggerCombinedPrint();
-      }
-    };
-    combPending.forEach(function(img) {
-      img.addEventListener('load', onCombImgReady);
-      img.addEventListener('error', onCombImgReady);
-    });
-    setTimeout(function() {
-      if (!combFired) {
-        combFired = true;
-        triggerCombinedPrint();
-      }
-    }, 3000);
-  } else {
-    triggerCombinedPrint();
-  }
+  printHtmlInFrame(printHtml);
 
   // Store for post-print
   wf1PrintResult = { sheetId, positions, isNewSheet, totalLabels: positions.length };
@@ -26841,11 +26837,12 @@ function buildCombinedPrintHtml(sh, manifest, sheetId) {
   const createdDate = new Date(sh.createdAt || Date.now()).toLocaleDateString();
   
   // Build CSS (same as buildSheetPrintHtml)
+  const paper = paperOf(spec);
   let html = '<!DOCTYPE html><html><head><style>';
-  html += '@page { size: letter; margin: 0; }';
+  html += '@page { size: ' + paper.css + '; margin: 0; }';
   html += '@media print { .print-sheet, .id-page { page-break-after: always; page-break-inside: avoid; } }';
   html += 'html, body { margin: 0; padding: 0; }';
-  html += '.print-sheet { width: 8.5in; height: 11in; margin: 0; padding: 0; position: relative; box-sizing: border-box; page-break-after: always; page-break-inside: avoid; }';
+  html += '.print-sheet { width: ' + paper.w + 'in; height: ' + paper.h + 'in; margin: 0; padding: 0; position: relative; box-sizing: border-box; page-break-after: always; page-break-inside: avoid; }';
   html += '.print-label { position:absolute; overflow:hidden; font-family:Arial,sans-serif; line-height:1.3; color:#000; display:flex; flex-direction:column; box-sizing:border-box; }';
   html += '.print-label-gfx { flex-direction:row; align-items:stretch; }';
   html += '.print-graphic { flex-shrink:0; display:flex; align-items:center; justify-content:center; overflow:hidden; }';
@@ -26881,8 +26878,9 @@ function buildCombinedPrintHtml(sh, manifest, sheetId) {
     html += '.tent-top .print-text-zone, .tent-bottom .print-text-zone { justify-content:center; }';
   }
   // ID label page styles - must force new page
-  html += '.id-page { width: 8.5in; min-height: 11in; height: 11in; display: flex; align-items: center; justify-content: center; font-family: Arial, sans-serif; page-break-before: always; page-break-inside: avoid; box-sizing: border-box; }';
+  html += '.id-page { width: ' + paper.w + 'in; min-height: ' + paper.h + 'in; height: ' + paper.h + 'in; display: flex; align-items: center; justify-content: center; font-family: Arial, sans-serif; page-break-before: always; page-break-inside: avoid; box-sizing: border-box; }';
   html += '.id-label { border: 2px solid #333; border-radius: 8px; padding: 24px 32px; text-align: center; max-width: 4in; }';
+  if (paper.w < 5) html += '.id-label { box-sizing: border-box; max-width: 3.5in; }';
   html += '.id-label h2 { margin: 0 0 6px; font-size: 18px; }';
   html += '.id-label .type { font-size: 14px; color: #555; margin-bottom: 12px; }';
   html += '.id-label .details { font-size: 11px; color: #777; margin-top: 10px; line-height: 1.5; }';
@@ -27440,14 +27438,16 @@ function printSheetLabel(sheetId) {
   const remaining = getRemainingCount(sh);
   const createdDate = new Date(sh.createdAt || Date.now()).toLocaleDateString();
 
-  // Build a simple centered identification label that prints on standard letter paper
+  // Build a simple centered identification label that prints on the same paper as the sheet
   // Uses a centered box — user flips the sheet and feeds it back through
   const deepLinkUrl = window.location.origin + window.location.pathname + '?action=openSheet&sheetId=' + encodeURIComponent(sheetId);
 
+  const paper = paperOf(spec);
   let html = '<!DOCTYPE html><html><head><style>';
-  html += '@page { size: letter; margin: 0; }';
-  html += 'html, body { margin: 0; padding: 0; width: 8.5in; height: 11in; display: flex; align-items: center; justify-content: center; font-family: Arial, sans-serif; }';
+  html += '@page { size: ' + paper.css + '; margin: 0; }';
+  html += 'html, body { margin: 0; padding: 0; width: ' + paper.w + 'in; height: ' + paper.h + 'in; display: flex; align-items: center; justify-content: center; font-family: Arial, sans-serif; }';
   html += '.id-label { border: 2px solid #333; border-radius: 8px; padding: 24px 32px; text-align: center; max-width: 4in; }';
+  if (paper.w < 5) html += '.id-label { box-sizing: border-box; max-width: 3.5in; }';
   html += '.id-label h2 { margin: 0 0 6px; font-size: 18px; }';
   html += '.id-label .type { font-size: 14px; color: #555; margin-bottom: 12px; }';
   html += '.id-label .details { font-size: 11px; color: #777; margin-top: 10px; line-height: 1.5; }';
@@ -29748,7 +29748,7 @@ function safeLoad(key, defaultValue) {
 
 function exportAllData() {
   const data = {
-    version: '3.34.0-test',
+    version: '3.35.0-test',
     exportedAt: new Date().toISOString(),
     settings: settings,
     sheets: sheets,
@@ -30159,7 +30159,7 @@ function init() {
   
   // Log stats for debugging
   const stats = getDataStats();
-  console.log('LabelKeeper v3.34.0-test initialized', stats);
+  console.log('LabelKeeper v3.35.0-test initialized', stats);
 }
 
 // ========== PRINT CARD AUTH HELPERS (must be global — called from onAuthStateChanged) ==========
